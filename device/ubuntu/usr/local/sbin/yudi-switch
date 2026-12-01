@@ -1,0 +1,337 @@
+#!/bin/sh
+# yudi-switch —— Xiaomi Pad 6 Max 14 双系统切换（Ubuntu 侧）
+#
+# 两个系统都从 slot A 启动。切换 = 把目标系统的 boot 镜像写入 boot_a，
+# 回读校验后重启；未安装的镜像存放在 Ubuntu rootfs 的
+# /var/lib/yudi-switch/{ubuntu,android}/boot.img。
+#
+# 用法:
+#   yudi-switch status
+#   yudi-switch to-android
+#   yudi-switch to-ubuntu          # 仅在从 Android 手动切回时可用的保险入口
+#   yudi-switch import-ubuntu <boot.img>
+#   yudi-switch import-android <boot.img>
+#
+# 所有写操作都带 SHA256 校验、回读验证与失败回滚；任何一步失败都不会重启。
+set -u
+
+PROG=yudi-switch
+STORE=${YUDI_SWITCH_STORE:-/var/lib/yudi-switch}
+BOOT_LABEL=boot_a
+
+BOOT_DEV=
+BOOT_BYTES=
+LIVE_FULL=
+LIVE_CLASS=
+RW_ARMED=0
+RW_PART_WAS=
+RW_DISK=
+RW_DISK_WAS=
+
+log() {
+	if [ -d "$STORE" ] && [ -w "$STORE" ]; then
+		printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$STORE/switch.log"
+	fi
+}
+
+say() { printf '%s: %s\n' "$PROG" "$*"; }
+warn() { printf '%s: %s\n' "$PROG" "$*" >&2; log "warn: $*"; }
+die() { printf '%s: %s\n' "$PROG" "$*" >&2; log "die: $*"; exit 1; }
+
+# ---------------------------------------------------------------------------
+# 分区定位
+
+resolve_boot() {
+	for base in /dev/block/by-name /dev/disk/by-partlabel; do
+		if [ -e "$base/$BOOT_LABEL" ]; then
+			readlink -f "$base/$BOOT_LABEL"
+			return 0
+		fi
+	done
+	for u in /sys/class/block/*/uevent; do
+		[ -e "$u" ] || continue
+		grep -qx "PARTNAME=$BOOT_LABEL" "$u" 2>/dev/null || continue
+		printf '/dev/%s\n' "$(basename "$(dirname "$u")")"
+		return 0
+	done
+	return 1
+}
+
+part_bytes() {
+	if [ -b "$1" ]; then
+		b=$(blockdev --getsize64 "$1" 2>/dev/null) && [ -n "$b" ] && { printf '%s\n' "$b"; return 0; }
+		s=$(cat "/sys/class/block/$(basename "$1")/size" 2>/dev/null) || return 1
+		printf '%s\n' "$((s * 512))"
+		return 0
+	fi
+	stat -c %s "$1"
+}
+
+parent_disk() {
+	n=$(basename "$1")
+	[ -e "/sys/class/block/$n/partition" ] || return 1
+	p=$(readlink -f "/sys/class/block/$n/..") || return 1
+	d=$(basename "$p")
+	[ -n "$d" ] && [ -e "$(dirname "$1")/$d" ] || return 1
+	printf '%s\n' "$(dirname "$1")/$d"
+}
+
+# ---------------------------------------------------------------------------
+# 内核只读标志（boot 分区及其父磁盘任一为 ro 时写入会被拒绝）
+
+ro_get() { blockdev --getro "$1" 2>/dev/null; }
+ro_set() { # <node> <0|1>
+	if [ "$2" = 1 ]; then blockdev --setro "$1" 2>/dev/null
+	else blockdev --setrw "$1" 2>/dev/null; fi
+}
+
+open_rw() {
+	RW_PART_WAS=$(ro_get "$BOOT_DEV")
+	case ${RW_PART_WAS:-x} in 0|1) ;; *) die "无法读取 $BOOT_DEV 的只读标志" ;; esac
+	RW_DISK=$(parent_disk "$BOOT_DEV") || RW_DISK=
+	RW_DISK_WAS=0
+	if [ -n "$RW_DISK" ]; then
+		RW_DISK_WAS=$(ro_get "$RW_DISK")
+		case ${RW_DISK_WAS:-x} in 0|1) ;; *) die "无法读取 $RW_DISK 的只读标志" ;; esac
+	fi
+	RW_ARMED=1
+	[ "$RW_DISK_WAS" = 1 ] && ro_set "$RW_DISK" 0
+	[ "$RW_PART_WAS" = 1 ] && ro_set "$RW_PART" 0
+	[ "$(ro_get "$BOOT_DEV")" = 0 ] || die "$BOOT_DEV 仍为只读"
+	[ -z "$RW_DISK" ] || [ "$(ro_get "$RW_DISK")" = 0 ] || die "$RW_DISK 仍为只读"
+}
+
+close_rw() {
+	[ "$RW_ARMED" = 1 ] || return 0
+	RW_ARMED=0
+	[ "$RW_PART_WAS" = 1 ] && ro_set "$BOOT_DEV" 1
+	if [ -n "$RW_DISK" ] && [ "$RW_DISK_WAS" = 1 ]; then
+		ro_set "$RW_DISK" 1
+	fi
+	return 0
+}
+
+on_exit() { close_rw; }
+trap on_exit EXIT
+trap 'exit 130' HUP INT TERM
+
+# ---------------------------------------------------------------------------
+# 镜像识别与校验
+
+u32_at() { # <file> <offset>
+	set -- $(dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | od -An -tu1)
+	[ "$#" = 4 ] || return 1
+	printf '%s\n' "$(($1 + $2 * 256 + $3 * 65536 + $4 * 16777216))"
+}
+
+# Ubuntu: header v2, page 4096, header 1660, 带 DTB
+# Android: header v3 (1580) 或 v4 (1584)
+classify() {
+	c_magic=$(dd if="$1" bs=8 count=1 2>/dev/null)
+	[ "$c_magic" = "ANDROID!" ] || { echo unknown; return 0; }
+	c_ver=$(u32_at "$1" 40) || { echo unknown; return 0; }
+	c_kernel=$(u32_at "$1" 8) || { echo unknown; return 0; }
+	[ "${c_kernel:-0}" -gt 0 ] || { echo unknown; return 0; }
+	case $c_ver in
+	2)
+		c_page=$(u32_at "$1" 36) || c_page=
+		c_head=$(u32_at "$1" 1644) || c_head=
+		c_dtb=$(u32_at "$1" 1648) || c_dtb=0
+		if [ "$c_page" = 4096 ] && [ "$c_head" = 1660 ] && [ "${c_dtb:-0}" -gt 0 ]; then
+			echo ubuntu; return 0
+		fi
+		;;
+	3|4)
+		c_head=$(u32_at "$1" 20) || c_head=
+		if { [ "$c_ver" = 3 ] && [ "$c_head" = 1580 ]; } ||
+		   { [ "$c_ver" = 4 ] && [ "$c_head" = 1584 ]; }; then
+			echo android; return 0
+		fi
+		;;
+	esac
+	echo unknown
+}
+
+sha_of_file() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1; }
+
+zeros() { # <bytes>
+	z_n=$1
+	[ "$z_n" -gt 0 ] || return 0
+	dd if=/dev/zero bs=1M count=$((z_n / 1048576)) 2>/dev/null
+	z_r=$((z_n % 1048576))
+	[ "$z_r" -eq 0 ] || dd if=/dev/zero bs=1 count=$z_r 2>/dev/null
+}
+
+padded_sha() { # <image>  —— 镜像 + 零填充到分区大小
+	p_size=$(stat -c %s "$1") || return 1
+	p_pad=$((BOOT_BYTES - p_size))
+	[ "$p_pad" -ge 0 ] || return 1
+	{ cat "$1" && zeros "$p_pad"; } | sha256sum | cut -d' ' -f1
+}
+
+sha_of_part() { # <device> <bytes>
+	if [ $(($2 % 4096)) -eq 0 ]; then
+		dd if="$1" bs=4096 count=$(($2 / 4096)) 2>/dev/null
+	else
+		dd if="$1" bs=512 count=$(($2 / 512)) 2>/dev/null
+	fi | sha256sum | cut -d' ' -f1
+}
+
+sums_lookup() { # <set dir>
+	sed -n 's/^\([0-9a-f]\{64\}\)  *\*\{0,1\}boot\.img$/\1/p' "$1/SHA256SUMS" 2>/dev/null | head -n 1
+}
+
+check_set() { # <ubuntu|android> [quiet]
+	cs_dir=$STORE/$1
+	cs_why=
+	if [ ! -d "$cs_dir" ]; then
+		cs_why="镜像库缺少 $1"
+	elif [ ! -f "$cs_dir/SHA256SUMS" ] || [ ! -f "$cs_dir/boot.img" ]; then
+		cs_why="镜像库 $1 不完整（缺 boot.img 或 SHA256SUMS）"
+	else
+		cs_want=$(sums_lookup "$cs_dir")
+		cs_size=$(stat -c %s "$cs_dir/boot.img")
+		if [ -z "$cs_want" ]; then
+			cs_why="SHA256SUMS 中没有 boot.img 条目"
+		elif [ "$(sha_of_file "$cs_dir/boot.img")" != "$cs_want" ]; then
+			cs_why="$1/boot.img 与 SHA256SUMS 不一致"
+		elif [ "$cs_size" -gt "$BOOT_BYTES" ]; then
+			cs_why="$1/boot.img 大于 $BOOT_LABEL 分区"
+		elif [ "$(classify "$cs_dir/boot.img")" != "$1" ]; then
+			cs_why="$1/boot.img 不是 $1 类型"
+		fi
+	fi
+	[ -n "$cs_why" ] || return 0
+	[ "${2:-}" = quiet ] || warn "$cs_why"
+	return 1
+}
+
+compute_live() {
+	[ -n "$LIVE_FULL" ] && return 0
+	LIVE_FULL=$(sha_of_part "$BOOT_DEV" "$BOOT_BYTES")
+	LIVE_CLASS=$(classify "$BOOT_DEV")
+	[ -n "$LIVE_FULL" ] || die "无法读取 $BOOT_DEV"
+}
+
+live_is_set() { # <set>
+	check_set "$1" quiet || return 1
+	[ "$(padded_sha "$STORE/$1/boot.img")" = "$LIVE_FULL" ]
+}
+
+# ---------------------------------------------------------------------------
+# 写入
+
+write_image() { # <image>
+	wi_size=$(stat -c %s "$1") || return 1
+	wi_pad=$((BOOT_BYTES - wi_size))
+	[ "$wi_pad" -ge 0 ] || return 1
+	{ cat "$1" && zeros "$wi_pad"; } |
+		dd of="$BOOT_DEV" bs=1048576 conv=notrunc 2>/dev/null || return 1
+	sync
+	blockdev --flushbufs "$BOOT_DEV" 2>/dev/null
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# 切换
+
+switch_to() { # <target set>
+	st_target=$1
+	[ "$(id -u)" = 0 ] || die "需要 root 权限"
+	[ -d "$STORE" ] || die "镜像库 $STORE 不存在，请先运行安装脚本"
+	BOOT_DEV=$(resolve_boot) || die "找不到 $BOOT_LABEL 分区"
+	BOOT_BYTES=$(part_bytes "$BOOT_DEV") || die "无法读取 $BOOT_LABEL 大小"
+
+	check_set "$st_target" || die "目标镜像不可用，未做任何修改"
+	compute_live
+
+	case $st_target in
+	android) st_current=ubuntu ;;
+	ubuntu) st_current=android ;;
+	esac
+
+	if live_is_set "$st_target"; then
+		say "$BOOT_LABEL 已经是 $st_target，无需切换"
+		return 0
+	fi
+	if ! live_is_set "$st_current"; then
+		die "$BOOT_LABEL 当前内容既不是 $st_current 也不匹配目标镜像（可能被手动刷写过）。先用 import-* 更新镜像库，未做任何修改"
+	fi
+
+	say "准备把 $st_target 写入 $BOOT_LABEL ..."
+	log "switch $st_current -> $st_target"
+	open_rw
+	if ! write_image "$STORE/$st_target/boot.img"; then
+		warn "写入失败，正在回滚"
+		write_image "$STORE/$st_current/boot.img" || warn "回滚失败：请在 fastboot 下恢复"
+		die "写入失败，未重启"
+	fi
+
+	rb=$(sha_of_part "$BOOT_DEV" "$BOOT_BYTES")
+	if [ "$rb" != "$(padded_sha "$STORE/$st_target/boot.img")" ]; then
+		warn "回读校验不一致，正在回滚"
+		write_image "$STORE/$st_current/boot.img" || warn "回滚失败：请在 fastboot 下恢复"
+		die "回读校验失败，未重启"
+	fi
+
+	close_rw
+	printf '{"boot_slot":"a","installed":"%s","time":"%s"}\n' \
+		"$st_target" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$STORE/state.json"
+	log "switch done: $st_target, rebooting"
+	say "已写入并校验 $st_target，正在重启"
+	sync
+	if command -v systemctl >/dev/null 2>&1; then
+		systemctl reboot
+	else
+		reboot
+	fi
+}
+
+import_set() { # <set> <image>
+	is_set=$1
+	is_src=$2
+	[ "$(id -u)" = 0 ] || die "需要 root 权限"
+	[ -f "$is_src" ] || die "镜像不存在: $is_src"
+	BOOT_DEV=$(resolve_boot) || die "找不到 $BOOT_LABEL 分区"
+	BOOT_BYTES=$(part_bytes "$BOOT_DEV") || die "无法读取 $BOOT_LABEL 大小"
+	cls=$(classify "$is_src")
+	[ "$cls" = "$is_set" ] || die "$is_src 是 $cls 类型，不能作为 $is_set 导入"
+	size=$(stat -c %s "$is_src")
+	[ "$size" -le "$BOOT_BYTES" ] || die "镜像比 $BOOT_LABEL 分区大"
+	mkdir -p "$STORE/$is_set"
+	cp -f "$is_src" "$STORE/$is_set/boot.img"
+	sha_of_file "$STORE/$is_set/boot.img" | awk '{print $1"  boot.img"}' >"$STORE/$is_set/SHA256SUMS"
+	say "已导入 $is_set 镜像（$size 字节）"
+	log "import $is_set from $is_src"
+}
+
+cmd_status() {
+	BOOT_DEV=$(resolve_boot) || die "找不到 $BOOT_LABEL 分区"
+	BOOT_BYTES=$(part_bytes "$BOOT_DEV") || die "无法读取 $BOOT_LABEL 大小"
+	compute_live
+	printf '%-10s %s (%s bytes)\n' "$BOOT_LABEL" "$BOOT_DEV" "$BOOT_BYTES"
+	printf '%-10s %s\n' "live" "$LIVE_CLASS"
+	for s in ubuntu android; do
+		if check_set "$s" quiet; then
+			if [ "$(padded_sha "$STORE/$s/boot.img")" = "$LIVE_FULL" ]; then
+				printf '%-10s ready, MATCHES %s\n' "$s" "$BOOT_LABEL"
+			else
+				printf '%-10s ready\n' "$s"
+			fi
+		else
+			printf '%-10s not usable\n' "$s"
+		fi
+	done
+}
+
+case ${1:-status} in
+	status) cmd_status ;;
+	to-android) switch_to android ;;
+	to-ubuntu) switch_to ubuntu ;;
+	import-ubuntu) import_set ubuntu "${2:?用法: $PROG import-ubuntu <boot.img>}" ;;
+	import-android) import_set android "${2:?用法: $PROG import-android <boot.img>}" ;;
+	-h|--help|help)
+		sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+		;;
+	*) die "未知命令: $1（可用: status to-android to-ubuntu import-ubuntu import-android）" ;;
+esac

@@ -112,6 +112,19 @@ fastboot reboot
 
 **本项目不涉及** GPT、userdata、persist、modem、vbmeta、super 等分区的修改。
 
+## 双系统切换（Android ↔ Ubuntu）
+
+两台系统都从 slot A 启动，切换 = 把目标系统 boot 镜像写入 `boot_a` 并回读校验后
+重启。Ubuntu 用桌面“重启到 Android”图标，Android 用 Magisk 模块
+`yudi_boot_ubuntu` 的“操作”按钮。安装、使用、镜像更新与安全机制详见
+[docs/DUALBOOT.md](docs/DUALBOOT.md)。
+
+## 蓝牙（BD 地址问题）
+
+WCN6855 的 NVM 默认地址未被编程时，`hci0` 会停留在 `DOWN RAW`。修复方式是在
+DTS bluetooth 节点提供真实 `local-bd-address`，详见
+[docs/BLUETOOTH.md](docs/BLUETOOTH.md)。
+
 ## 调试工具
 
 - `tools/evcap.py`：抓取 `/dev/input/event0` 原始多点触摸事件

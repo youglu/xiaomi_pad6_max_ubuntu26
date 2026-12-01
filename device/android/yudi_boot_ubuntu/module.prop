@@ -1,0 +1,6 @@
+id=yudi_boot_ubuntu
+name=yudi 一键切换 Ubuntu
+version=v0.1
+versionCode=1
+author=yudi mainline project
+description=在 Magisk 管理器点击本模块的“操作”按钮，把 Ubuntu 的 boot 镜像写入 boot_a 并重启。写入前做 SHA256 校验，写入后回读验证，失败自动回滚。
