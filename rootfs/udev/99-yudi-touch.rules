@@ -1,0 +1,2 @@
+# Novatek NT36532 on SPI: 标记为内置触摸屏（坐标转置已固化进内核驱动）
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="NVTCapacitiveTouchScreen*", ENV{ID_INPUT_TOUCHSCREEN}="1", ENV{ID_INPUT}="1"

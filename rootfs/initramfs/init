@@ -1,0 +1,453 @@
+#!/bin/busybox sh
+# yudi mainline initramfs
+# 目标：尽快拿到 USB gadget 串口（ttyGS0），其次挂载 Ubuntu rootfs。
+# 显示栈放在最后，因为它最可能卡住，不能挡住控制台。
+/bin/busybox --install -s /bin
+export PATH=/bin:/sbin
+
+msg() {
+	echo "yudi-init: $*" > /dev/kmsg 2>/dev/null
+	echo "yudi-init: $*"
+}
+
+# pmsg 通道：内核日志写入 ramoops 的 pmsg 区，Android 启动后可从
+# /sys/fs/pstore/pmsg-ramoops-0 读出。这是不依赖 USB/显示的唯一日志通道。
+pmsg() {
+	[ -e /dev/pmsg0 ] || return 0
+	echo "yudi: $*" > /dev/pmsg0 2>/dev/null
+}
+
+dump_dmesg() {
+	[ -e /dev/pmsg0 ] || return 0
+	dmesg 2>/dev/null | while IFS= read -r l; do
+		echo "klog: $l" > /dev/pmsg0 2>/dev/null
+	done
+}
+
+# 屏幕诊断：UFS/logfs/pstore 全部不可用时，把与 UFS 相关的内核日志直接
+# 打印到 tty0（ABL 已保留 splash 帧缓冲，simplefb earlycon 可显示）。
+diag() {
+	mount -t debugfs none /sys/kernel/debug 2>/dev/null
+	# 走 /dev/kmsg：init 的 stdout 在 framebuffer 上不可见，只有 printk 通道能显示
+	d() { echo "<4>yudi-diag: $*" > /dev/kmsg 2>/dev/null; }
+	d "==== yudi DIAG BEGIN ===="
+	d "model: $(tr -d '\000' < /proc/device-tree/model 2>/dev/null)"
+	d "pmsg0: $(ls /dev/pmsg0 2>/dev/null || echo MISSING)"
+	d "modules: $(cut -d' ' -f1 /proc/modules 2>/dev/null | tr '\n' ' ')"
+	d "qmp drv dir: $(ls /sys/bus/platform/drivers 2>/dev/null | grep -i qmp | tr '\n' ' ')"
+	d "ufs drv dir: $(ls /sys/bus/platform/drivers 2>/dev/null | grep -i ufs | tr '\n' ' ')"
+	d "phy bound: $(ls /sys/bus/platform/drivers/qcom-qmp-ufs-phy 2>/dev/null | grep -v -E 'bind|unbind|uevent|module' | tr '\n' ' ')"
+	d "ufshc bound: $(ls /sys/bus/platform/drivers/ufshcd-qcom 2>/dev/null | grep -v -E 'bind|unbind|uevent|module' | tr '\n' ' ')"
+	d "--- deferred ---"
+	cat /sys/kernel/debug/devices_deferred 2>/dev/null | while IFS= read -r l; do d "  $l"; done
+	d "--- phy/ufs/reg dmesg ---"
+	dmesg 2>/dev/null | grep -i -E 'qmp|ufs|1d80000|1d84000|rpmh|regulator|supply' | tail -n 35 | while IFS= read -r l; do d "$l"; done
+	d "==== yudi DIAG END ===="
+}
+
+# ---- 0. 持久化日志：yudi 的 logfs 分区（vfat，Android 挂在 /dev/logfs）
+# 只要 UFS 起来了就能把这份日志直接写进手机存储；重启进 Android 后
+# 「adb shell su -c 'cat /dev/logfs/dmesg.log'」即可拿到，不需要拍照。
+LOGFS_DEV=
+mount_logfs() {
+	[ -d /logfs ] && [ "$LOGFS_DEV" ] && return 0
+	[ -d /logfs ] || mkdir -p /logfs
+	for d in /dev/block/by-name/logfs /dev/sda13; do
+		[ -b "$d" ] || continue
+		if mount -t vfat -o rw,noatime,umask=0000 "$d" /logfs 2>/dev/null; then
+			LOGFS_DEV=$d
+			return 0
+		fi
+	done
+	return 1
+}
+
+logfs_write() {
+	[ -d /logfs ] || return 0
+	# logfs 只有约 4.8MB 空闲，dmesg 截断到最近 15000 行足够定位
+	dmesg 2>/dev/null | tail -n 15000 > /logfs/dmesg.log 2>/dev/null
+	{
+		echo "uptime: $(cat /proc/uptime)"
+		echo "model: $(tr -d '\000' < /proc/device-tree/model 2>/dev/null)"
+		echo "cmdline: $(cat /proc/cmdline)"
+		echo "partitions:"
+		ls /dev/block/by-name 2>/dev/null
+		echo "blockdevs:"
+		ls /dev/sd* /dev/mmcblk* 2>/dev/null
+		echo "udc: $(ls /sys/class/udc 2>/dev/null)"
+	} > /logfs/status.log 2>/dev/null
+	sync
+}
+
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mkdir -p /sys/kernel/config
+mount -t configfs none /sys/kernel/config 2>/dev/null
+
+msg "start $(cat /proc/version)"
+msg "model: $(tr -d '\000' < /proc/device-tree/model 2>/dev/null)"
+pmsg "init running"
+dump_dmesg
+
+# ---- 1. USB gadget 串口（优先级最高，与显示/存储无关）----
+# NXP eUSB2 repeater 挂在 i2c5（geniqup@9c0000/i2c@994000）上，
+# 必须先加载 GENI I2C 控制器，否则 repeater 永远不 probe，
+# hsphy 会一直 deferred（v34 日志：wait for supplier eusb2-repeater@4f）。
+modprobe i2c-qcom-geni || msg "modprobe i2c-qcom-geni failed"
+i=0
+while [ $i -lt 25 ] && [ ! -e /sys/bus/i2c/devices/i2c-5 ]; do
+	sleep 0.2
+	i=$((i + 1))
+done
+msg "usb: i2c buses: $(ls /sys/bus/i2c/devices 2>/dev/null | tr '\n' ' ')"
+
+for m in phy-snps-eusb2 phy-qcom-qmp-combo phy-qcom-i2c-eusb2-repeater phy-qcom-eusb2-repeater libcomposite u_serial usb_f_acm usb_f_rndis; do
+	modprobe "$m" || msg "modprobe $m failed"
+done
+pmsg "usb modules done: $(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')"
+
+setup_gadget() {
+	for r in /sys/class/usb_role/*/role; do
+		[ -w "$r" ] && echo device > "$r" 2>/dev/null
+	done
+	G=/sys/kernel/config/usb_gadget/g1
+	[ -d "$G" ] || mkdir -p "$G" 2>/dev/null || return 1
+	echo 0x1d6b > "$G/idVendor" 2>/dev/null
+	echo 0x0104 > "$G/idProduct" 2>/dev/null
+	mkdir -p "$G/strings/0x409" 2>/dev/null
+	echo "yudi mainline" > "$G/strings/0x409/manufacturer" 2>/dev/null
+	echo "yudi debug console" > "$G/strings/0x409/product" 2>/dev/null
+	mkdir -p "$G/configs/c.1/strings/0x409" 2>/dev/null
+	echo "acm+rndis" > "$G/configs/c.1/strings/0x409/configuration" 2>/dev/null
+	mkdir -p "$G/functions/acm.usb0" 2>/dev/null
+	ln -sf "$G/functions/acm.usb0" "$G/configs/c.1/" 2>/dev/null
+	# USB 网络（无屏调试用：设备 usb0 与主机互通，ssh 访问）
+	mkdir -p "$G/functions/rndis.usb0" 2>/dev/null
+	ln -sf "$G/functions/rndis.usb0" "$G/configs/c.1/" 2>/dev/null
+	UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
+	if [ -n "$UDC" ]; then
+		echo "$UDC" > "$G/UDC" 2>/dev/null && msg "gadget bound to $UDC"
+	else
+		msg "no UDC yet"
+	fi
+}
+
+# dwc3/PHY 是模块，probe 较晚：先切 device 角色，再最多等 20s 让 UDC 出现
+for r in /sys/class/usb_role/*/role; do
+	[ -w "$r" ] && echo device > "$r" 2>/dev/null
+done
+i=0
+while [ $i -lt 40 ] && [ -z "$(ls /sys/class/udc 2>/dev/null)" ]; do
+	sleep 0.5
+	i=$((i + 1))
+done
+pmsg "udc after wait: $(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')"
+setup_gadget
+i=0
+while [ $i -lt 50 ] && [ ! -c /dev/ttyGS0 ]; do
+	sleep 0.2
+	i=$((i + 1))
+done
+
+# 不再在 ttyGS0 上常驻调试 shell：它会与 switch_root 后 systemd 的 console
+# 抢同一个 tty（v41 实测）。需要交互时走 USB 网络 SSH；找不到 rootfs 时才在
+# 失败分支里 exec 一个 shell。
+if [ -c /dev/ttyGS0 ]; then
+	msg "gadget console ready: /dev/ttyGS0"
+else
+	msg "no ttyGS0, continue without console"
+fi
+
+# 在 initramfs 阶段就给 usb0 配好静态地址：
+# 即使 Ubuntu 侧 NetworkManager 未生效，主机也能直接 SSH 进来看状态。
+i=0
+while [ $i -lt 25 ] && [ ! -e /sys/class/net/usb0 ]; do
+	sleep 0.2
+	i=$((i + 1))
+done
+if [ -e /sys/class/net/usb0 ]; then
+	ifconfig usb0 192.168.42.2 netmask 255.255.255.0 up 2>/dev/null &&
+		msg "usb0 configured 192.168.42.2/24" ||
+		msg "usb0 config failed"
+else
+	msg "usb0 interface not present"
+fi
+
+# ---- 2. 存储 ----
+# GPU 的 SMMU（3da0000.iommu）依赖 gpucc 时钟；gpucc 是模块，必须在
+# deferred-probe 超时前加载，否则 arm-smmu probe 返回 -110，adreno/msm
+# 无法绑定，最终 DSI1 host 连接失败（v53 实测）。
+modprobe gpucc-sm8450 || msg "modprobe gpucc-sm8450 failed"
+for m in phy-qcom-qmp-ufs ufs_qcom; do
+	modprobe "$m" || msg "modprobe $m failed"
+done
+
+i=0
+while [ $i -lt 50 ]; do
+	[ -e /dev/block/by-name ] && break
+	sleep 0.2
+	i=$((i + 1))
+done
+pmsg "storage stage done: $(ls /dev/block/by-name 2>/dev/null | wc -l) partitions"
+dump_dmesg
+
+# logfs：唯一能自动把日志带出设备的通道。UFS 一旦 probe 成功就立刻落盘，
+# 之后每 15 秒刷新一次，随时重启都不会丢关键信息。
+if mount_logfs; then
+	msg "logfs mounted from $LOGFS_DEV, writing logs"
+	logfs_write
+	( while true; do sleep 15; logfs_write; done ) &
+else
+	msg "!! logfs not available (UFS down?)"
+fi
+
+# ---- 2.5 WCN6855 Wi-Fi/PCIe 上电（默认启用）----
+# WCN6855 由 pwrseq-qcom-wcn 上电后才能做 PCIe 链路训练。
+# 这一步放在 initramfs 里，任何 hang 都能通过 /dev/kmsg（ttyGS0）和 logfs 看到。
+# 需要隔离 PCIe 问题时可在命令行加 yudi.nopcie=1 跳过。
+PCI_OK=1
+case " $(cat /proc/cmdline) " in
+*" yudi.nopcie=1 "*) PCI_OK=0 ;;
+esac
+if [ "$PCI_OK" = 1 ]; then
+	msg "pcie: loading power sequencing + wifi modules"
+	for m in libarc4 rfkill cfg80211 mac80211 phy-qcom-qmp-pcie pwrseq-core \
+		 pwrseq-qcom-wcn pci-pwrctrl-core pci-pwrctrl-pwrseq \
+		 mhi mhi-pci-generic qrtr qrtr-mhi ath11k ath11k_pci; do
+		msg "pcie: insmod $m"
+		modprobe "$m" || msg "pcie: modprobe $m failed"
+		logfs_write
+	done
+	msg "pcie: fw: $(ls /lib/firmware/ath11k/WCN6855/hw2.0 2>/dev/null | tr '\n' ' ')"
+	msg "pcie: triggering rescan"
+	echo 1 > /sys/bus/pci/rescan 2>/dev/null
+	sleep 3
+	for d in /sys/bus/pci/devices/*; do
+		[ -e "$d/vendor" ] || continue
+		msg "pcie dev $(basename "$d") v=$(cat "$d/vendor" 2>/dev/null) d=$(cat "$d/device" 2>/dev/null) drv=$(basename "$(readlink -f "$d/driver" 2>/dev/null)" 2>/dev/null)"
+	done
+	msg "pcie: devices=$(ls /sys/bus/pci/devices 2>/dev/null | tr '\n' ' ')"
+	logfs_write
+fi
+
+# ---- 3. 显示（默认点亮；调试时可在命令行加 yudi.noscreen=1 跳过）----
+NOSCREEN=0
+case " $(cat /proc/cmdline) " in
+*" yudi.noscreen=1 "*) NOSCREEN=1 ;;
+esac
+
+if [ "$NOSCREEN" = "1" ]; then
+	msg "display: disabled by yudi.noscreen (screen stays unpowered)"
+else
+	# ktz8866 背光挂在 i2c1/i2c5 上，而 GENI I2C 控制器是模块。若不先加载，
+	# i2c client 不会创建，ktz8866 probe 不会执行（v15 日志表现为 no backlight device）。
+	msg "display: loading i2c-qcom-geni"
+	modprobe i2c-qcom-geni || msg "display: modprobe i2c-qcom-geni failed"
+	i=0
+	while [ $i -lt 25 ] && [ ! -e /sys/bus/i2c/devices/i2c-1 ]; do
+		sleep 0.2
+		i=$((i + 1))
+	done
+	msg "display: i2c buses: $(ls /sys/bus/i2c/devices 2>/dev/null | tr '\n' ' ')"
+
+	for m in drm_kms_helper drm_display_helper gpucc-sm8450 msm i2c-qcom-geni ktz8866 panel-xiaomi-m80; do
+		msg "display: loading $m"
+		# probe 若卡死会挡住 rootfs 挂载，限时避免整机停在 initramfs
+		timeout 30 modprobe "$m" || msg "display: modprobe $m failed/timeout"
+		msg "display: $m done"
+		logfs_write
+	done
+	# NT36532 触摸走 SPI，并与面板共用 TDDI die：必须在面板 prepare 之后
+	# 加载，驱动会跟随 panel notifier 在每次 prepare 后重新下发固件。
+	# 先加载 GENI SPI 控制器，否则 spi4.0 设备不存在，触摸无法绑定。
+	msg "display: loading gpi"
+	timeout 20 modprobe gpi || msg "display: modprobe gpi failed"
+	msg "display: loading spi-geni-qcom"
+	timeout 20 modprobe spi-geni-qcom || msg "display: modprobe spi-geni-qcom failed"
+	msg "display: loading novatek-nt36532-spi"
+	timeout 20 modprobe novatek-nt36532-spi || msg "display: modprobe novatek-nt36532-spi failed"
+	msg "display: touch done"
+	logfs_write
+
+	msg "display: all modules done"
+
+	# DRM 状态诊断：确认 connector 是否 connected、有无可用 mode、fbdev 是否创建。
+	msg "drm: fb=$(ls /dev/fb* 2>/dev/null | tr '\n' ' ')"
+	for c in /sys/class/drm/card*-*; do
+		[ -e "$c/status" ] || continue
+		msg "drm: $(basename "$c") status=$(cat "$c/status" 2>/dev/null) mode=$(head -1 "$c/modes" 2>/dev/null)"
+	done
+	msg "drm: connectors=$(cat /sys/class/drm/card0/status 2>/dev/null)"
+fi
+
+# 可见信号：背光 1Hz 闪烁。没有串口/USB 时，这是唯一能证明 init 跑起来的证据。
+i=0
+while [ $i -lt 100 ]; do
+	set -- /sys/class/backlight/*/brightness
+	[ -e "$1" ] && break
+	sleep 0.2
+	i=$((i + 1))
+done
+if [ -e "$1" ]; then
+	msg "backlight found: $1"
+	pmsg "backlight found: $1"
+	MAX=$(cat /sys/class/backlight/*/max_brightness 2>/dev/null | head -1)
+	[ -n "$MAX" ] || MAX=2047
+	for b in /sys/class/backlight/*/brightness; do
+		echo "$MAX" > "$b" 2>/dev/null
+	done
+	msg "backlight max=$MAX, set to max"
+else
+	msg "no backlight device"
+fi
+
+# mac80211/ath11k 在 STA 关联时会通过 crypto_alloc_shash 请求这些算法；
+# 内核里是模块（=m），rootfs 未安装 crypto 模块，必须在这里预加载，
+# 否则报 "failed to allocate michael_mic shash (-2)" 且认证必失败（v51 实测）。
+for cm in michael_mic cmac ccm gcm ctr; do
+	modprobe -q "$cm" 2>/dev/null || true
+done
+
+# 注意：本 busybox 没有 blkid applet（v35 实测 rc=127），
+# 因此不能靠 LABEL 识别 rootfs，改为逐个分区挂载探测 os-release。
+find_root() {
+	mkdir -p /mnt/probe
+	for d in /dev/block/by-name/* /dev/sd*[0-9] /dev/mmcblk*p* /dev/nvme*n*p*; do
+		[ -b "$d" ] || continue
+		if mount -t ext4 -o ro,noatime "$d" /mnt/probe 2>/dev/null; then
+			if [ -r /mnt/probe/etc/os-release ] &&
+			   grep -q '^NAME="Ubuntu"' /mnt/probe/etc/os-release 2>/dev/null; then
+				umount /mnt/probe
+				echo "$d"
+				return 0
+			fi
+			umount /mnt/probe
+		fi
+	done
+	case "$(cat /proc/cmdline)" in
+	*root=/dev/*)
+		echo "$(cat /proc/cmdline | tr ' ' '\n' | grep '^root=' | cut -d= -f2)"
+		return 0
+		;;
+	esac
+	return 1
+}
+
+ROOT=$(find_root)
+# UFS 分区枚举可能比模块加载慢，重试避免偶发找不到 rootfs（v40 实测）
+i=0
+while [ -z "$ROOT" ] && [ $i -lt 12 ]; do
+	sleep 1
+	ROOT=$(find_root)
+	i=$((i + 1))
+done
+[ -n "$ROOT" ] && msg "rootfs found after retries: $ROOT"
+LOOP_MOUNTED=
+
+# 方案 1：没有 yudi-root 分区时，从 userdata 文件系统内的镜像文件 loop 挂载。
+# 镜像放置约定（Android 视角）：/data/linux/ubuntu-26.04-yudi-rootfs.img
+if [ -z "$ROOT" ]; then
+	msg "no yudi-root partition, trying loop image on userdata"
+	mkdir -p /mnt
+	for d in /dev/block/by-name/userdata /dev/sda*; do
+		[ -b "$d" ] || continue
+		MNTED=
+		# busybox blkid 不识别 f2fs，这里直接按类型逐个尝试挂载
+		for fstype in f2fs ext4; do
+			if mount -t "$fstype" -o rw,noatime "$d" /mnt 2>/dev/null; then
+				MNTED=$fstype
+				break
+			fi
+		done
+		[ -n "$MNTED" ] || continue
+		IMG=$(ls /mnt/linux/*.img /mnt/*ubuntu*.img 2>/dev/null | head -1)
+		if [ -n "$IMG" ]; then
+			mkdir -p /newroot
+			# busybox 没有 losetup applet，用 mount -o loop 直接挂载
+			if mount -t ext4 -o rw,loop,noatime "$IMG" /newroot 2>/dev/null; then
+				ROOT=$IMG
+				LOOP_MOUNTED=1
+				msg "loop root mounted: $IMG (on $d, $MNTED)"
+				break
+			fi
+			msg "loop mount $IMG failed"
+		else
+			msg "no rootfs image under /mnt/linux on $d ($MNTED)"
+		fi
+		umount /mnt
+	done
+fi
+
+if [ -z "$ROOT" ] && [ -z "$LOOP_MOUNTED" ]; then
+	msg "!! no rootfs labelled yudi-root found"
+	diag
+	msg "diag printed, holding 10min for photo"
+	sleep 600
+	if [ -c /dev/ttyGS0 ]; then
+		exec setsid sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+	fi
+	exec sh
+fi
+
+msg "rootfs: $ROOT"
+mkdir -p /newroot
+if [ -z "$LOOP_MOUNTED" ]; then
+	if ! mount -o rw,noatime "$ROOT" /newroot; then
+		msg "!! failed to mount $ROOT"
+		exec sh
+	fi
+fi
+
+# 日志必须在移动 /dev 之前写完（移动后老根里的 /dev/kmsg 路径为空）
+msg "switching to /newroot"
+pmsg "switching to /newroot on $ROOT"
+dump_dmesg
+logfs_write
+
+# NetworkManager 一接管 usb0 就会清掉 initramfs 配好的地址（v42/v43 实测掉线），
+# 把 usb0 设为 unmanaged，保证 USB 网络在整个会话里稳定可用。
+mkdir -p /newroot/etc/NetworkManager/conf.d
+if [ ! -e /newroot/etc/NetworkManager/conf.d/99-yudi-usb0.conf ]; then
+	cat > /newroot/etc/NetworkManager/conf.d/99-yudi-usb0.conf <<'EOF'
+[keyfile]
+unmanaged-devices=interface-name:usb0
+EOF
+fi
+
+# USB ACM（ttyGS0）串口控制台自动登录 root：rootfs 的 root 密码是锁定的，
+# SSH 无法用密码登录；autologin 不校验密码，便于交互执行 nmcli / GPU 验证。
+GETTY_D=/newroot/etc/systemd/system/serial-getty@ttyGS0.service.d
+mkdir -p "$GETTY_D"
+if [ ! -e "$GETTY_D/autologin.conf" ]; then
+	cat > "$GETTY_D/autologin.conf" <<'EOF'
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty --autologin root --noclear %I 115200 vt100
+EOF
+fi
+mkdir -p /newroot/etc/systemd/system/getty.target.wants
+ln -sf /lib/systemd/system/serial-getty@.service \
+	/newroot/etc/systemd/system/getty.target.wants/serial-getty@ttyGS0.service 2>/dev/null
+
+# 把 initramfs 里的固件同步进 rootfs：msm 的 GPU 初始化是延迟发生的，
+# switch_root 之后 /lib/firmware 只看得到 rootfs，只放在 ramdisk 会导致
+# a730_zap.mdt 报 -2、GPU hw init 失败（v54 实测）。
+if [ ! -e /newroot/lib/firmware/qcom/a730_zap.mdt ] && [ -d /lib/firmware ]; then
+	mkdir -p /newroot/lib/firmware
+	cp -a /lib/firmware/. /newroot/lib/firmware/ 2>/dev/null
+	msg "firmware synced to rootfs"
+fi
+
+mount --move /dev /newroot/dev
+mount --move /proc /newroot/proc
+mount --move /sys /newroot/sys
+
+# systemd 期望 /run 是 tmpfs（Ubuntu initramfs 的约定）
+mkdir -p /newroot/run
+mount -t tmpfs tmpfs /newroot/run 2>/dev/null
+
+# 不用 busybox switch_root：它会递归删除旧根，遇到 /logfs（vfat）挂载时会停住，
+# 实测出现「/ 仍是 initramfs、/proc 已空」的卡死状态。
+# 用 chroot + exec 直接把 PID1 换成 systemd。
+exec chroot /newroot /sbin/init

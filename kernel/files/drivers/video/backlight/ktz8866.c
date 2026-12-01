@@ -1,0 +1,325 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Backlight driver for the Kinetic KTZ8866
+ *
+ * Copyright (C) 2022, 2023 Jianhua Lu <lujianhua000@gmail.com>
+ */
+
+#include <linux/backlight.h>
+#include <linux/err.h>
+#include <linux/gpio/consumer.h>
+#include <linux/i2c.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/regmap.h>
+
+#define DEFAULT_BRIGHTNESS 1500
+#define MAX_BRIGHTNESS 2047
+#define REG_MAX 0x15
+
+/* reg */
+#define DEVICE_ID 0x01
+#define BL_CFG1 0x02
+#define BL_CFG2 0x03
+#define BL_BRT_LSB 0x04
+#define BL_BRT_MSB 0x05
+#define BL_EN 0x08
+#define LCD_BIAS_CFG1 0x09
+#define LCD_BIAS_CFG2 0x0A
+#define LCD_BIAS_CFG3 0x0B
+#define LCD_BOOST_CFG 0x0C
+#define OUTP_CFG 0x0D
+#define OUTN_CFG 0x0E
+#define FLAG 0x0F
+#define BL_OPTION1 0x10
+#define BL_OPTION2 0x11
+#define PWM2DIG_LSBs 0x12
+#define PWM2DIG_MSBs 0x13
+#define BL_DIMMING 0x14
+#define PWM_RAMP_TIME 0x15
+
+/* definition */
+#define BL_EN_BIT BIT(6)
+#define LCD_BIAS_EN 0x9F
+#define PWM_HYST 0x5
+
+struct ktz8866 {
+	struct i2c_client *client;
+	struct regmap *regmap;
+	bool led_on;
+	struct gpio_desc *enable_gpio;
+};
+
+static const struct regmap_config ktz8866_regmap_config = {
+	.reg_bits = 8,
+	.val_bits = 8,
+	.max_register = REG_MAX,
+};
+
+struct ktz8866 *ktz_b;
+
+static int ktz8866_write(struct ktz8866 *ktz, unsigned int reg,
+			 unsigned int val)
+{
+	int ret;
+
+	ret = regmap_write(ktz->regmap, reg, val);
+	if (ret)
+		dev_err(&ktz->client->dev, "write reg 0x%02x failed: %d\n", reg, ret);
+
+	if (ktz_b) {
+		ret = regmap_write(ktz_b->regmap, reg, val);
+		if (ret)
+			dev_err(&ktz_b->client->dev, "write reg 0x%02x failed: %d\n",
+				reg, ret);
+	}
+
+	return 0;
+}
+
+static int ktz8866_update_bits(struct ktz8866 *ktz, unsigned int reg,
+			       unsigned int mask, unsigned int val)
+{
+	int ret;
+
+	ret = regmap_update_bits(ktz->regmap, reg, mask, val);
+	if (ret)
+		dev_err(&ktz->client->dev, "update reg 0x%02x failed: %d\n", reg, ret);
+
+	if (ktz_b) {
+		ret = regmap_update_bits(ktz_b->regmap, reg, mask, val);
+		if (ret)
+			dev_err(&ktz_b->client->dev, "update reg 0x%02x failed: %d\n",
+				reg, ret);
+	}
+
+	return 0;
+}
+
+static int ktz8866_backlight_update_status(struct backlight_device *backlight_dev)
+{
+	struct ktz8866 *ktz = bl_get_data(backlight_dev);
+	unsigned int brightness = backlight_get_brightness(backlight_dev);
+
+	if (!ktz->led_on && brightness > 0) {
+		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, BL_EN_BIT);
+		ktz->led_on = true;
+	} else if (brightness == 0) {
+		ktz8866_update_bits(ktz, BL_EN, BL_EN_BIT, 0);
+		ktz->led_on = false;
+	}
+
+	/* Set brightness */
+	ktz8866_write(ktz, BL_BRT_LSB, brightness & 0x7);
+	ktz8866_write(ktz, BL_BRT_MSB, (brightness >> 3) & 0xFF);
+
+	return 0;
+}
+
+static const struct backlight_ops ktz8866_backlight_ops = {
+	.options = BL_CORE_SUSPENDRESUME,
+	.update_status = ktz8866_backlight_update_status,
+};
+
+static void ktz8866_init(struct ktz8866 *ktz)
+{
+	unsigned int val = 0;
+
+	if (!of_property_read_u32(ktz->client->dev.of_node, "current-num-sinks", &val))
+		ktz8866_write(ktz, BL_EN, BIT(val) - 1);
+	else
+		/* Enable all 6 current sinks if the number of current sinks isn't specified. */
+		ktz8866_write(ktz, BL_EN, BIT(6) - 1);
+
+	if (!of_property_read_u32(ktz->client->dev.of_node, "kinetic,current-ramp-delay-ms", &val)) {
+		if (val <= 128)
+			ktz8866_write(ktz, BL_CFG2, BIT(7) | (ilog2(val) << 3) | PWM_HYST);
+		else
+			ktz8866_write(ktz, BL_CFG2, BIT(7) | ((5 + val / 64) << 3) | PWM_HYST);
+	}
+
+	if (!of_property_read_u32(ktz->client->dev.of_node, "kinetic,led-enable-ramp-delay-ms", &val)) {
+		if (val == 0)
+			ktz8866_write(ktz, BL_DIMMING, 0);
+		else {
+			unsigned int ramp_off_time = ilog2(val) + 1;
+			unsigned int ramp_on_time = ramp_off_time << 4;
+			ktz8866_write(ktz, BL_DIMMING, ramp_on_time | ramp_off_time);
+		}
+	}
+
+	if (of_property_read_bool(ktz->client->dev.of_node, "kinetic,enable-lcd-bias"))
+		ktz8866_write(ktz, LCD_BIAS_CFG1, LCD_BIAS_EN);
+
+	/*
+	 * 清 BL_CFG1 bit0（PWM_EN）。KTZ8866 数据手册：0x02[0]=PWM_EN，
+	 * 复位默认 0xFA（bit0=0）。yudi 上 ABL 遗留 BL_CFG1=0x53，bit0=1，
+	 * 即启用了 PWM 调光，而本平台 PWM 引脚无输入，背光无输出。
+	 * 其余位保持不变（OVP/频率/电流沿用 bootloader 适配值）。
+	 */
+	ktz8866_update_bits(ktz, BL_CFG1, BIT(0), 0);
+}
+
+static int ktz8866_probe(struct i2c_client *client)
+{
+	const struct i2c_device_id *id = i2c_client_get_device_id(client);
+	struct backlight_device *backlight_dev;
+	struct backlight_properties props;
+	struct ktz8866 *ktz;
+	unsigned int devid;
+	int ret = 0;
+
+	if (id->driver_data == 1 && !ktz_b)
+		return -EPROBE_DEFER;
+
+	ktz = devm_kzalloc(&client->dev, sizeof(*ktz), GFP_KERNEL);
+	if (!ktz)
+		return -ENOMEM;
+
+	ktz->client = client;
+	ktz->regmap = devm_regmap_init_i2c(client, &ktz8866_regmap_config);
+	if (IS_ERR(ktz->regmap))
+		return dev_err_probe(&client->dev, PTR_ERR(ktz->regmap), "failed to init regmap\n");
+
+	/* 诊断：读 DEVICE_ID 确认 i2c 通信正常（厂商芯片固定值 0x0c）。 */
+	ret = regmap_read(ktz->regmap, DEVICE_ID, &devid);
+	if (ret)
+		dev_err(&client->dev, "read device id failed: %d\n", ret);
+	else
+		dev_info(&client->dev, "device id 0x%02x\n", devid);
+
+	/*
+	 * yudi 厂商设备树未提供 vddpos/vddneg（芯片由常开轨供电），
+	 * 因此这两路按可选电源处理。
+	 */
+	ret = devm_regulator_get_enable_optional(&client->dev, "vddpos");
+	if (ret && ret != -ENODEV)
+		return dev_err_probe(&client->dev, ret, "get regulator vddpos failed\n");
+	ret = devm_regulator_get_enable_optional(&client->dev, "vddneg");
+	if (ret && ret != -ENODEV)
+		return dev_err_probe(&client->dev, ret, "get regulator vddneg failed\n");
+
+	if (id->driver_data == 2) {
+		ktz_b = ktz;
+		goto end;
+	}
+
+	ktz->enable_gpio = devm_gpiod_get_optional(&client->dev, "enable", GPIOD_OUT_HIGH);
+	if (IS_ERR(ktz->enable_gpio))
+		return PTR_ERR(ktz->enable_gpio);
+
+	/*
+	 * yudi 厂商 DT 使用 hwen/enn/enp/panelid 四个 GPIO（tlmm 6/53/66/75），
+	 * 其中 hwen 作芯片硬件使能；enn/enp 为使能电荷泵，这里一并拉高。
+	 */
+	if (!ktz->enable_gpio) {
+		ktz->enable_gpio = devm_gpiod_get_optional(&client->dev, "hwen",
+							   GPIOD_OUT_HIGH);
+		if (IS_ERR(ktz->enable_gpio))
+			return dev_err_probe(&client->dev, PTR_ERR(ktz->enable_gpio),
+					     "get hwen gpio failed\n");
+	}
+	for (const char *name = "enn"; name; name = NULL) {
+		struct gpio_desc *g = devm_gpiod_get_optional(&client->dev, name,
+							      GPIOD_OUT_HIGH);
+		if (IS_ERR(g))
+			return dev_err_probe(&client->dev, PTR_ERR(g),
+					     "get %s gpio failed\n", name);
+	}
+	{
+		struct gpio_desc *enp = devm_gpiod_get_optional(&client->dev, "enp",
+								GPIOD_OUT_HIGH);
+		struct gpio_desc *panelid;
+
+		if (IS_ERR(enp))
+			return dev_err_probe(&client->dev, PTR_ERR(enp),
+					     "get enp gpio failed\n");
+		panelid = devm_gpiod_get_optional(&client->dev, "panelid", GPIOD_IN);
+		if (IS_ERR(panelid))
+			return dev_err_probe(&client->dev, PTR_ERR(panelid),
+					     "get panelid gpio failed\n");
+		if (panelid)
+			dev_info(&client->dev, "panelid=%d\n",
+				 gpiod_get_value_cansleep(panelid));
+	}
+
+	memset(&props, 0, sizeof(props));
+	props.type = BACKLIGHT_RAW;
+	props.max_brightness = MAX_BRIGHTNESS;
+	props.brightness = DEFAULT_BRIGHTNESS;
+	props.scale = BACKLIGHT_SCALE_LINEAR;
+
+	backlight_dev = devm_backlight_device_register(&client->dev, "ktz8866-backlight",
+					&client->dev, ktz, &ktz8866_backlight_ops, &props);
+	if (IS_ERR(backlight_dev))
+		return dev_err_probe(&client->dev, PTR_ERR(backlight_dev),
+				"failed to register backlight device\n");
+
+	ktz8866_init(ktz);
+
+	i2c_set_clientdata(client, backlight_dev);
+	backlight_update_status(backlight_dev);
+
+	/* 诊断：读回关键寄存器，确认写入生效并检查 FLAG 故障位。 */
+	{
+		static const unsigned int dbg_regs[] = {
+			DEVICE_ID, BL_CFG1, BL_CFG2, BL_BRT_LSB, BL_BRT_MSB,
+			BL_EN, LCD_BIAS_CFG1, LCD_BIAS_CFG2, LCD_BIAS_CFG3,
+			LCD_BOOST_CFG, OUTP_CFG, OUTN_CFG, FLAG,
+			PWM2DIG_LSBs, PWM2DIG_MSBs, BL_DIMMING,
+		};
+		unsigned int i, v;
+
+		for (i = 0; i < ARRAY_SIZE(dbg_regs); i++) {
+			if (regmap_read(ktz->regmap, dbg_regs[i], &v))
+				continue;
+			dev_info(&client->dev, "dbg reg 0x%02x = 0x%02x\n",
+				 dbg_regs[i], v);
+		}
+	}
+
+end:
+	return 0;
+}
+
+static void ktz8866_remove(struct i2c_client *client)
+{
+	struct backlight_device *backlight_dev = i2c_get_clientdata(client);
+	backlight_dev->props.brightness = 0;
+	backlight_update_status(backlight_dev);
+}
+
+static const struct i2c_device_id ktz8866_ids[] = {
+	{ "ktz8866", 0},
+	{ "ktz8866a", 1 },
+	{ "ktz8866b", 2 },
+	{}
+};
+MODULE_DEVICE_TABLE(i2c, ktz8866_ids);
+
+static const struct of_device_id ktz8866_match_table[] = {
+	{ .compatible = "kinetic,ktz8866", },
+	{ .compatible = "kinetic,ktz8866a", },
+	{ .compatible = "kinetic,ktz8866b", },
+	/* yudi 厂商 DTS 使用 ktz, 前缀（/soc/i2c@984000/ktz8866@11 等） */
+	{ .compatible = "ktz,ktz8866", },
+	{ .compatible = "ktz,ktz8866b", },
+	{},
+};
+MODULE_DEVICE_TABLE(of, ktz8866_match_table);
+
+static struct i2c_driver ktz8866_driver = {
+	.driver = {
+		.name = "ktz8866",
+		.of_match_table = ktz8866_match_table,
+	},
+	.probe = ktz8866_probe,
+	.remove = ktz8866_remove,
+	.id_table = ktz8866_ids,
+};
+
+module_i2c_driver(ktz8866_driver);
+
+MODULE_DESCRIPTION("Kinetic KTZ8866 Backlight Driver");
+MODULE_AUTHOR("Jianhua Lu <lujianhua000@gmail.com>");
+MODULE_LICENSE("GPL");

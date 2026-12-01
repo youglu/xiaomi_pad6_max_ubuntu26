@@ -1,0 +1,12 @@
+# 构建产物与二进制，不入库
+output/
+*.img
+*.ko
+*.dtb
+*.dtbo
+*.cpio
+*.cpio.gz
+*.o
+*.cmd
+*.log
+__pycache__/

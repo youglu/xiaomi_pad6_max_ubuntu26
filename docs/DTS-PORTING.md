@@ -1,0 +1,317 @@
+# DTS Porting — yudi (Xiaomi Pad 6 Max 14)
+
+基线：`yzddmr6/linux-sm8450-liuqin` 分支 `liuqin-6.17`（Linux 6.17.0-rc1）。
+主线已有 `sm8475-xiaomi-yudi.dts` 骨架，本阶段在其上做增量适配，不重建整树。
+
+工作副本：`linux-yudi/arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dts`
+构建树：WSL2 `/opt/src/linux-sm8450-liuqin`（脚本 `scripts/yudi-build-wsl.sh`）
+
+## 证据来源
+
+| 优先级 | 来源 | 用途 |
+|---|---|---|
+| 1 | 运行时设备树 `/proc/device-tree`（root 采集，26922 节点） | 最终生效的 GPIO/中断/供电事实 |
+| 2 | 官方 `dtbo-40-id0-rev0.dts`（Android 13 MIUI 14） | 板级节点原始写法 |
+| 3 | liuqin 主线 DTS | Mainline 绑定写法参照，非硬件事实来源 |
+| 4 | 设备 `/sys`、dmesg、`sensorservice` | 交叉验证 |
+
+## 第一批：I2C 补全与按键
+
+| 节点 | 地址/总线 | 关键属性 | Reuse |
+|---|---|---|---|
+| hall lid / tablet | GPIO10 / GPIO23 | `SW_LID`、`SW_TABLET_MODE`，pull-up，debounce 150ms | NEW |
+| `keyboard@4c` | i2c13 @a94000 | irq GPIO50（data）/ GPIO46（wakeup），reset GPIO83，wake GPIO42，vdd `pm8350c_l13`，dvdd `pm8350c_l12` | PARTIAL |
+| `redriver@28` (PS5169) | i2c9 @a84000 | enable GPIO58，cc-orientation GPIO91；`status=disabled`（无驱动） | NEW |
+| `nfc@54` (NTAG5) | i2c9 @a84000 | pu GPIO125，hpd GPIO120；`status=disabled`（无驱动） | NEW |
+| `pm8350c_l1` | — | 修正骨架 `regulator_name` 拼写错误 | FULL |
+
+键盘 compatible 说明：厂商节点为 `nanosic,803`，上游驱动/绑定只认 `nanosic,wn8030`，
+DTS 使用通用名并在注释记录厂商 ID；供电两路已在 DTS 中如实描述。
+
+## 第二批：USB-C / 电源
+
+| 节点 | 内容 | 依据 |
+|---|---|---|
+| `&usb_1` | 删除 `select-utmi-as-pipe-clk` | 该属性仅适用于纯 USB2 |
+| `&usb_1_dwc3` | `dr_mode=otg`、`usb-role-switch`、`role-switch-default-mode=host`、双 PHY | UCSI 对未知外设报 `USB_ROLE_NONE`，默认 peripheral 会掉 xHCI |
+| `&usb_1_qmpphy` | `qcom,sm8475-qmp-usb3-dp-phy`，`vdda-phy=pm8350c_l10`，`vdda-pll=pm8350_l1`，portselect gpio91 | SM8475 combo PHY，与 liuqin 一致 |
+| `pmic-glink` | UCSI connector，hs/ss/sbu 三 endpoint，power/data dual | 厂商存在 pmic-glink；无温度 ADC 通道故省略 |
+| `typec-mux@42` | `fcs,fsa4480`，接 `pmic_glink_sbu` | 运行时 `i2c@994000/fsa4480@42`；vcc 可选故不填 |
+| `regulators-4` | PMR735B：l1 912mV、l2 1.2V、l4 1.8V、l5 800mV、l6 480–904mV（无 l3/l7） | 运行时 `rpmh-regulator-ldof*` 读取 |
+| `&wcn6855_pmu` | 补 `vddpmumx=pmr735a_s2`、`vddpmucx=pm8350_s11` | liuqin 同平台拓扑 |
+
+## 已知缺口（驱动侧）
+
+1. `dvdd-supply`：上游 `hid-nanosic` 只取 `vdd`。已加最小补丁
+   （`devm_regulator_get_optional("dvdd")` + 开关电成对处理），并同步
+   `nanosic,wn8030.yaml`。**补丁位于构建树，需在正式分支中复核。**
+2. `eusb2_repeater` 的 `reset-gpio` 不被上游 schema/driver 识别；
+   需要在驱动中加入 reset gpio 处理或改用 pinctrl 方案。
+3. PS5169 / NTAG5 / KTZ8866 / NT36532 均为本项目自研或厂商驱动，
+   无上游 schema，`dtbs_check` 会报 “failed to match any schema”，属预期。
+4. `pcie@1c00000` 使用 `qcom,pcie-sm8550` compatible 但沿用 sm8450 时钟名，
+   需决定改 compatible 还是改 clock-names。
+5. `videocc`/`camcc` power-domains 数量、`qmp-ufs-phy` 缺 power-domains 属骨架既有问题。
+
+## 构建与验证
+
+```sh
+# DTB
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- qcom/sm8475-xiaomi-yudi.dtb
+# schema
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- CHECK_DTBS=y qcom/sm8475-xiaomi-yudi.dtb
+```
+
+当前状态：DTB 编译通过（119,351 字节），schema 告警 35 条，均属上述 3/4/5 类。
+产物：`output/dtb/sm8475-xiaomi-yudi.dtb`
+
+## 配置片段
+
+`linux-yudi/config/yudi.config`：面板 NT36532、KTZ8866 背光、NVT 触摸、
+HID_NANOSIC、UCSI/PMIC-GLINK/FSA4480、QMP combo PHY 等。
+`CONFIG_DRM_MSM` 及其 panel/backlight 依赖被 tristate 依赖固定在 `=m`，
+需与 initramfs 模块一起加载。
+
+## 双 DSI 配对核对（2026-11-26）
+
+结论：**现有 endpoint 配对正确，无需修改**，只需在 DTS 里把约束注释固定下来。
+
+关键点：`nt36532_probe()` 拿到的 `dsi->dev.of_node` 是 **`panel@0`**（DSI 设备节点），
+不是 DSI host 节点。因此
+`of_graph_get_remote_node(node, 1, -1)` 取的是 panel 的 `port@1`，
+经 `panel_in_1 → mdss_dsi1_out` 得到 `mdss_dsi1` 这个 **DSI host 节点**，
+随后 `of_find_mipi_dsi_host_by_node()` 才能命中并注册第二条链路。
+（此前误判为 port@1 指向 panel 自身会 `-EPROBE_DEFER`，是按 host 节点解读造成的。）
+
+编译后 DTB（`dtc -I dtb -O dts`）实测的 phandle 解析：
+
+| 引用 | 实际指向 |
+|---|---|
+| `panel@0` 的父节点 | `dsi@ae94000`（mdss_dsi0，带 `qcom,master-dsi`） |
+| `panel@0/port@0` → 0xf5 | `dsi@ae94000` 的 `port@1` endpoint，`data-lanes = <0 1 2 3>` |
+| `panel@0/port@1` → 0xf6 | `dsi@ae96000` 的 `port@1` endpoint，`data-lanes = <0 1 2 3>` |
+| `dsi@ae96000` phys | 0xf7 = `dsi1_phy`；`assigned-clock-parents = <0xec 0> <0xec 1>` 指向 **dsi0_phy** |
+
+对照树内参考实现 `sm8250-xiaomi-elish-common.dtsi`（同为 nt36523 系列双 DSI，
+`display_panel` 挂 `mdss_dsi0`、双 `port@`、`master-dsi` 在 dsi0），结构完全一致。
+另确认 `0/1` 即 `dt-bindings/clock/qcom,dsi-phy-28nm.h` 的
+`DSI_BYTE_PLL_CLK`/`DSI_PIXEL_PLL_CLK`。
+
+厂商 DT 的 `qcom,dsi-ctrl-num` / `qcom,dsi-phy-num` 都是两 cell `<0 1>`，
+不存在"主控是 DSI1"的信息，故 master 放在 dsi0 无冲突。
+
+## ABL 启动链与自带 DTB 的 boot 镜像（2026-11-27）
+
+实测结论（推翻此前假设）：**vendor_boot 不是正确的注入点**。stock vendor_boot 的 DTB 段
+是 **6 个基础平台 FDT**（`scripts/list-vendorboot-dtbs.py` 可复现）：
+
+| # | offset | size | model | compatible | msm-id |
+|---|---|---|---|---|---|
+| 1 | 0x14f2000 | 480776 | Cape LTE Only | qcom,cape-v2 | 0x21c |
+| 2 | 0x1567608 | 480764 | Cape | qcom,cape | 0x212 |
+| 3 | 0x15dcc04 | 480812 | **CapeP** | qcom,capep | **0x213** |
+| 4 | 0x1652230 | 392795 | Diwali HSP | qcom,diwali | 0x1fa |
+| 5 | 0x1771d7c | 392782 | DiwaliP | qcom,diwalip | 0x223 |
+| 6 | 0x19a88bc | 500319 | Waipio | qcom,waipio | 0x1c9 |
+
+本机是 **#3 capep**，再由 ABL 套用 dtbo 分区里 `entry.40`
+（`Yudi based on Qualcomm Technologies, Inc SM8475`，`board-id 0x10008`、
+`xiaomi,miboard-id 0xb`）才得到运行时 DT。上一次替换的 #1（cape-v2）本机根本不用。
+
+参考项目 `xiaomipad-6pro-mainline` 的结论（`tools/lib/build-bootimg.sh` 注释）：
+ABL 对**镜像携带的 DTB**强制套用 stock DTBO，套用失败即中止启动；主线 DTB 因缺少
+`__symbols__` 而必然失败。
+
+### 已完成的离线产物
+
+1. `scripts/extract-abl-dtbs.py` → `/opt/work/yudi-abl/dtbs/dtb-01..06.dtb` +
+   `/opt/work/yudi-abl/overlays/entry.0..49`（dtbo.img 头部与条目均为大端）。
+2. `tools/lib/abl-symbols.py`（参考项目）注入 `__symbols__` 并集 + sink：
+   50 overlay / 6 base / **1781 符号**，sink phandle 0x148 → `/opt/work/yudi-abl/input.dtb`。
+3. `scripts/mk-boot-v2-avb.sh` → `output/boot/boot-yudi-v2-sink.img`
+   （header v2、`dtb_size=0x35ae7`、`dtb_addr=0x01f00000`、AVB hash footer、填满 boot 分区）。
+
+根节点身份属性已写入 DTS：`qcom,msm-id = <0x213 0x10000 0x21c 0x10000 0x212 0x10000>`、
+`qcom,board-id = <0x10008 0x0>`、`xiaomi,miboard-id = <0xb 0x0>`
+（**本机 hwid.project=11，不是 liuqin 的 0x10**）。
+
+注意：`fdtoverlay` 的离线套用结果（44/50）**不能代表 ABL**——用同一个 entry.40 套到
+stock capep 基础 DTB 也只有 15/50 成功，而真机每天都能正常启动，说明高通 `ufdt` 的
+overlay 语义与上游 libfdt 不同。因此该步骤只能靠真机验证。
+
+## 2026-11-27 真机实验结果（重要，推翻此前结论）
+
+| boot 分区内容 | 屏幕现象 | 结论 |
+|---|---|---|
+| v4，无 DTB（ABL 用 vendor_boot 的 capep + overlays） | 小米 Logo 显示约 10s → 重启循环 | ABL 正常；内核在 vendor DT 下 panic（panic=10 生效） |
+| v2，**原厂 capep dtb-03 原样** | 小米 Logo 常驻，不重启 | **ABL 接受 boot 分区的 DTB**；内核在 vendor DT 下死挂 |
+| v2，主线 DTB（镜像 stock 身份属性 + sink） | **全黑，连 Logo 都没有** | ABL 在初始化显示之前就出问题 → 主线 DTB 缺少 ABL 需要的厂商显示节点 |
+| v2，主线 DTB（自行声明 msm-id/board-id/miboard-id） | 全黑 | 同上 |
+
+由此确认：
+
+1. boot 分区携带 DTB 的方案在 yudi 上**可行**（ABL 会用它，并照常套 overlay）；
+2. 主线 DTB 会让 ABL 连 splash 都不画 —— ABL 的连续开机画面依赖 DT 里的厂商
+   `mdss_dsi*`/panel 节点，主线 DT 里没有；
+3. 但即使 ABL 正常（原厂 DTB），**主线内核仍然死挂**，说明问题不止在 DT；
+4. 目前没有可用的日志通道：`pstore` 的 console/pmsg 区 Android 侧都读不出来
+   （Android 内核未开 console 后端，pmsg 写入后重启仍为空），USB gadget 也未枚举。
+
+initramfs 侧已修复的致命 bug：`/bin/busybox` 之前是 **x86-64** 版本（arm64 无法执行），
+已换成 Ubuntu arm64 静态 busybox；模块集裁剪到 30 个；init 改为「先 USB、后存储、最后显示」。
+
+## 日志通道（2026-11-27，解决上述第 4 条）
+
+### 结论：不用物理串口，用 `earlycon=simplefb` 把日志画到屏幕上
+
+排查 uart7 后确认量产机没有可用调试串口：
+
+| 事实 | 证据 |
+|---|---|
+| uart7 = `serial@99c000`，compatible `qcom,geni-debug-uart` | `sm8450.dtsi:1608` |
+| 物理引脚 GPIO26(RX)/GPIO27(TX)，function `qup7` | `sm8450.dtsi:4331-4343` |
+| 厂商 DT 的 `stdout-path` 确实指向它 | 运行时 DT `chosen/stdout-path` = `/soc/qcom,qup_uart@99c000:115200n8` |
+| 但厂商 cmdline 带 `msm_geni_serial.con_enabled=0` | `01-cmdline-bootconfig.txt` |
+| 参考项目明确记录该 UART 量产机未引出 | `sm8475-xiaomi-liuqin.dts:68-69`："names the GENI debug UART, **which is not brought out on a retail unit**" |
+
+liuqin 的做法（`device/configs/liuqin-firstboot.config`、`tools/lib/build-bootimg.sh`）
+是在 ABL 留下的 splash framebuffer 上跑 earlycon，比任何 initcall 都早，
+正好覆盖我们"内核在 initramfs 之前就死挂"的场景。
+
+### 关键前提：诊断镜像必须用 stock dtb-03，不能用主线 DTB
+
+主线 DTB 下 ABL 不画 splash → 显示通路未建立 → simplefb 无处可画（全黑）。
+而 stock capep dtb-03 会让 ABL 正常初始化显示并画 Logo（已实测），
+同一配置下主线内核仍然死挂 —— 这正是唯一能看见死挂点的组合。
+
+| 产物 | 说明 |
+|---|---|
+| `scripts/split-dtbseg.py` | 从 `vendor_boot_image.dtb` 拆出 6 个基础 DTB；#3 = capep，msm-id `0x213` |
+| `yudi-abl/dtbs/dtb-03.dtb` | 诊断 base |
+| `scripts/yudi-diag-overlay.dts` | 注入 `/chosen` 的 simplefb 节点 + 诊断 bootargs |
+| `scripts/mk-diag-boot.sh` | 合成 + 断言属性存活，导出 `.cmdline` |
+| `output/boot/dtb-03-diag.dtb` | 480,930 字节，已生成并校验通过 |
+| `scripts/mk-boot-diag.sh` | 组装 boot 镜像（需 WSL2 的 mkbootimg/avbtool） |
+
+stock dtb-03 的 `/chosen` 实测只有 `bootargs`/`stdout-path`/`phandle`，
+**缺 `#address-cells`/`#size-cells`/`ranges`** —— 缺了这三项
+simplefb 的 `of_address_to_resource()` 返回 `OF_BAD_ADDR` 并静默不输出，
+overlay 已补齐。
+
+overlay 后已验证 ABL 依赖项完好：`qcom,msm-id = <0x213 0x10000>`、
+`qcom,board-id = <0x00 0x00>`、`compatible = "qcom,capep"`、
+`__symbols__` 1451 个（与 base 完全一致，ABL 仍可套 dtbo-40）。
+
+### framebuffer 参数：地址/大小已证实，几何待真机确认
+
+| 参数 | 值 | 来源 | 可信度 |
+|---|---|---|---|
+| 地址 | `0xb8000000` | 运行时 DT `splash_region/reg` | **已证实** |
+| 大小 | `0x2b00000` (43MB) | 同上 | **已证实** |
+| 宽×高 | 1800×2880 | 推断（同 SoC+同 2880×1800 面板+同 ABL 世代，沿用 liuqin） | **待确认** |
+| stride | 7200 | 同上 | **待确认** |
+| 格式 | `a8r8g8b8` | 同上 | **待确认** |
+
+`scripts/verify-splash-fb.sh` 在真机 Android 上跑一次即可确认
+（`/sys/class/graphics/fb0/` → `/proc/iomem` → `dumpsys SurfaceFlinger` → `/dev/mem`）。
+几何错了不会变砖，只是屏幕无输出或花屏，改后重跑 `mk-diag-boot.sh` 即可。
+
+### 第二通道：ramoops 必须内置
+
+运行时 DT 有 `ramoops@0xa7000000`（4MB = console 2MB + pmsg 2MB），主线 DTS 已如实复制。
+但 `output/kernel/yudi_defconfig` 显示 `CONFIG_PSTORE_RAM=m`、
+`# CONFIG_PSTORE_CONSOLE is not set`、`# CONFIG_PSTORE_PMSG is not set` ——
+内核在 initramfs 加载模块前就死挂，ramoops 作为模块永远不会注册，
+这才是此前"pmsg 写入后重启仍为空"的真实原因（不是 Android 侧的问题）。
+已在 `linux-yudi/config/yudi.config` 全部改为 `=y`。
+
+### 诊断 bootargs（已导出到 `output/boot/dtb-03-diag.cmdline`）
+
+```
+earlycon=simplefb keep_bootcon console=drm_log console=tty0
+initcall_blacklist=simplefb_driver_init initcall_debug ignore_loglevel loglevel=8
+clk_ignore_unused pd_ignore_unused rootwait panic=0 panic_on_oops=1
+hung_task_panic=1 softlockup_panic=1 watchdog_thresh=5 qcom_q6v5_pas.slpi_auto_boot=0
+```
+
+针对本次故障模式的关键项：
+
+- `panic=0` —— 此前 v4 镜像 `panic=10` 导致循环重启，永远看不到现场；现在画面定格
+- `softlockup_panic=1` + `hung_task_panic=1` + `watchdog_thresh=5` —— 把"死挂"转成带栈回溯的 panic 直接显示
+- `initcall_debug` —— 死挂前的最后一个 initcall 就是根因位置
+- 故意不含 `mtdoops.dump_oops`：那会经 block2mtd 写 `/dev/block/sda15`，属于对分区的写入；持久化日志改走 ramoops，不碰闪存
+
+### WSL2 侧构建顺序
+
+（2026-11-27 更新：构建环境已迁到本机原生 Linux，WSL2 方案作废，见下节）
+
+## 2026-11-27 构建环境迁移到本机（原生 Linux）
+
+旧 WSL2 树（/opt/src/linux-sm8450-liuqin）随 Windows 环境丢失，本机
+`linux-sm8450-liuqin/` 只是残缺 sparse checkout。已重建：
+
+| 项 | 位置 | 说明 |
+|---|---|---|
+| 内核树 | `linux-6.17/` | 浅克隆 `yzddmr6/linux-sm8450-liuqin@liuqin-6.17`（ed0dad5d2，6.17.0-rc1） |
+| mkbootimg | `tools/aosp-mkbootimg/` | AOSP commit 954bc3ea（与参考项目同版本） |
+| avbtool | `tools/avb/avbtool.py` | LineageOS android_external_avb lineage-21.0 |
+| busybox | 取自 rootfs `/usr/bin/busybox` | arm64 静态，已验证 |
+
+树内重放了两处此前只存在于 WSL 树的补丁（已用
+`scripts/compare-panel-init.py` 验证 113/113 与厂商 DT 一致）：
+
+1. `panel-novatek-nt36532.c`：0x12/0x13→0x30/0x31、`51 5c` 单字节、
+   `51 0f ff` 字节序、新增 `yudi_off_sequence`（ff 27 / d1 20 / ff 10）
+2. `hid-nanosic.c`：可选 `dvdd-supply`（`devm_regulator_get_optional`，
+   -ENODEV 降级），与 DTS 的 `pm8350c_l12` 对接
+
+构建命令（全部本机可跑）：
+
+```sh
+# 内核（Image.gz 14,658,947 / DTB 119,882 / modules）
+cd linux-6.17 && make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j32 Image.gz dtbs modules
+# initramfs（30 模块闭包，2,012,216 字节）
+bash scripts/mk-initramfs-local.sh
+# 诊断 DTB + boot 镜像
+bash scripts/mk-diag-boot.sh dtb
+bash scripts/mk-boot-diag.sh
+```
+
+产物（校验和见 `output/boot/checksums-diag.txt`）：
+
+- `output/boot/boot-yudi-diag.img`（192MB，header v2，dtb_addr 0x01f00000，
+  AVB hash footer NONE；kernel/ramdisk/dtb/cmdline 已逐项 cmp 验证）
+- `output/recovery/boot_a-stock-mui14.img`（从原厂包提取的回滚镜像，
+  sha256 c65c5794…，弥补 A 槽全零备份）
+
+## ⚠️ 安全告警：A 槽分区备份无效
+
+审计 `../partition_backup_full/` 发现：
+
+| 文件 | 状态 |
+|---|---|
+| `boot_a.img` (192MB) | **全零** |
+| `vendor_boot_a.img` (96MB) | **全零** |
+| `dtbo_a.img` (24MB) | **全零** |
+| `boot_b` / `vendor_boot_b` / `dtbo_b` | 有效，但属另一固件（`yudi:12/OS3.0.3.0.VMHCNXM`，HyperOS/Android 12），与本机运行的 MIUI14 不同 |
+| `vbmeta_a/b`、`abl_a`、`xbl_a`、`modem_a`、`persist`、`devinfo` | 有效 |
+
+原因是备份时 A 槽正在挂载使用，`dd` 读回全零。
+`docs/FEASIBILITY.md` 第 14 行"分区备份齐全，具备恢复能力"的说法**不成立**，需修正。
+
+**实际恢复能力来自原厂包**，已确认存在且完整：
+`/run/media/youg/diskE1/roms/yudi/yudi_images_mui14.tgz`
+内含 `boot.img`、`vendor_boot.img`、`dtbo.img`、`vbmeta.img`、`super.img`
+（目录 `yudi_images_V14.0.6.0.TMHCNXM_13.0/images/`）。
+另有独立 `/run/media/youg/diskE1/roms/yudi/boot.img`（ANDROID! magic，192MB）。
+
+建议：任何写 boot 分区前，先从 mui14 原厂包解出 `boot.img` 作为回滚镜像，
+不要依赖现有 A 槽备份。
+
+## 下一阶段
+
+1. 接上 yudi 真机跑 `scripts/verify-splash-fb.sh`，确认 framebuffer 几何
+2. WSL2 重编内核（simplefb earlycon + pstore 内置）并组装诊断镜像
+3. 首次真机启动取得死挂点日志，据此定位根因
+4. 音频评估：主线无 `cs35l43` 支持，8 颗功放需独立方案
+5. 充电/电量：`pmic_glink` 电池通道与 fg1/fg2 对接验证
