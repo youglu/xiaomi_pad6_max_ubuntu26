@@ -396,3 +396,18 @@ bash scripts/mk-boot-diag.sh
 
 - 调试 PS5169 期间不得改动 dwc3 为 OTG（会黑屏且无日志）；保持 v75 的 USB2-only。
 - 若需早期日志，改用 stock dtb-03 诊断链；常规功能验证走 Wi-Fi SSH（IP 会变，用 USB 192.168.42.2）。
+
+### 验证结果（2026-12-02）
+
+- PS5169 驱动已落地并可 probe：`geni_i2c a84000.i2c` + `ps5169 4-0028: PS5169 redriver registered`；
+  I2C 0x28 / GPIO58 / QUP1(qupv3_id_1 + gpi_dma1) 均正确；typec port0 与内置屏无影响。
+- 方案 A 快速验证（probe 强制 USB+DP 直通）后插 DP 显示器：`card0-DP-1` 仍 disconnected。
+- 关键证据：
+  - passive 转接器：`port0-partner/accessory_mode=none`、`supports_usb_power_delivery=no`；
+  - 换 PD 线后：`supports_usb_power_delivery=yes`，但 `accessory_mode` 仍 none、无任何 altmode 注册，
+    partner 在 sysfs 反复重枚举；
+  - DP PHY 持续 `phy-88e8000.phy.1 poweron -110` + `msm_dp_display_host_phy_init failed -110`。
+- 结论：DP 卡在 **ADSP/PD 的 DisplayPort altmode 协商层**（未上报 0xff01）；PS5169 与线材都不是卡点，
+  `-110` 是下游现象。
+- 驱动最终态：probe 置 SAFE，按 typec_mux/typec_switch 收到的 altmode 状态切换（不强制直通）。
+- 后续若继续 DP：需从 ADSP PD 固件/配置或 pmic-glink altmode 消息侧排查，mainline 可调空间有限。
