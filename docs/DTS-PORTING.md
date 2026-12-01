@@ -315,3 +315,38 @@ bash scripts/mk-boot-diag.sh
 3. 首次真机启动取得死挂点日志，据此定位根因
 4. 音频评估：主线无 `cs35l43` 支持，8 颗功放需独立方案
 5. 充电/电量：`pmic_glink` 电池通道与 fg1/fg2 对接验证
+
+## 2026-12-01 ADSP 认证修复与外接 DP 现状（v75 已验证）
+
+### 1. ADSP remoteproc 认证失败（-22 EINVAL）已修复
+
+- 现象：`q6v5_pas 3000000.remoteproc: failed to authenticate: -22`，adsp 始终 `offline`，
+  进而 `pmic-glink` 无 PDR → typec/altmode 全链路不可用。
+- 根因（DTS 缺陷，非固件问题）：`sm8450.dtsi` 的 `rmtfs_mem` 就在 `memory@9fd00000`
+  （0x280000，带 `qcom,vmid = MSS_MSA`）。yudi 又定义了同址的 `adsp_mem@9fd00000`
+  （0x3100000）。仅 `delete-node/ &adsp_mem` 而不删 `rmtfs_mem` 时，两者同址被 dtc
+  **合并成一个节点**，ADSP 的 `memory-region` 继承了 `"qcom,rmtfs-mem"` 与 `vmid` 属性，
+  固件内存被当作 RMTFS/MSS 区处理，TrustZone hashing 不通过 → EINVAL。
+- 修复：在板级 DTS 中同时 `delete-node/ &rmtfs_mem;`（与 liuqin 一致）后再重建
+  `adsp_mem@9fd00000`。修复后 adsp `running`，`pmic-glink` 收到 `audio_pd`/`charger_pd`，
+  `typec port0`/`port0-partner` 出现，`fsa4480` 绑定成功（`3-0042 -> fsa4480`）。
+
+### 2. 外接 DisplayPort 现状与结论
+
+- DP 控制器 / QMP 组合 PHY 已在 DTS 启用：`card0-DP-1` 正常枚举（内置 DSI-1 不受影响）。
+- 插入 USB-C 显示器后：HPD 到达 DP 控制器，但 `msm_dp` 反复报
+  `DP PHY initialization failed: -110`（ETIMEDOUT，PHY serdes PLL 锁不上）。
+- 定位链：
+  1. altmode 未协商出 DisplayPort — `port0-partner` 无 0xff01 SVID，
+     `supported_accessory_modes` 仅 `analog_audio debug`；
+  2. 未切 DP → `fsa4480` 不把 SBU 切到 DP → AUX/DPCD 读不到 → 链路速率=0 → PHY PLL 不锁；
+  3. vendor 的 `ucsi_glink` 明确依赖 **PS5169**（Parade redriver），主线无该驱动，
+     这很可能是 yudi DP altmode 缺失的硬前置。
+- 为使 typec supplier 链完整而尝试把 dwc3 改为 OTG + usb-role-switch + QMP USB3 PHY，
+  结果 **启动阶段黑屏且 USB 不枚举**（recovery 失败），已回退为 USB2-only。
+  后续若再试，必须先用 pstore/ramoops 抓 panic，不要直接刷入。
+
+### 3. 当前工作基线
+
+- 可启动镜像：`output/boot/boot-yudi-v75-adspfix.img`（ADSP 修复 + 内置屏 + Wi-Fi/USB 调试）。
+- 有效 DTS 改动仅两处：`delete-node/ &rmtfs_mem`（ADSP 修复）、DP/QMP/fsa4480 节点启用。

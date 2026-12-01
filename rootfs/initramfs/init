@@ -124,6 +124,9 @@ setup_gadget() {
 	ln -sf "$G/functions/acm.usb0" "$G/configs/c.1/" 2>/dev/null
 	# USB 网络（无屏调试用：设备 usb0 与主机互通，ssh 访问）
 	mkdir -p "$G/functions/rndis.usb0" 2>/dev/null
+	# 固定两端 MAC：否则每次启动主机侧 enx 名称与 DHCP/静态 IP 都会变化
+	echo 02:11:22:33:44:02 > "$G/functions/rndis.usb0/dev_addr" 2>/dev/null
+	echo 02:11:22:33:44:01 > "$G/functions/rndis.usb0/host_addr" 2>/dev/null
 	ln -sf "$G/functions/rndis.usb0" "$G/configs/c.1/" 2>/dev/null
 	UDC=$(ls /sys/class/udc 2>/dev/null | head -1)
 	if [ -n "$UDC" ]; then

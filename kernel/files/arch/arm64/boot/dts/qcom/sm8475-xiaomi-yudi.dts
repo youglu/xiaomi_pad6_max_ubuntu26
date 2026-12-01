@@ -27,6 +27,19 @@
 #include "pm8350.dtsi"
 #include "pm8350c.dtsi"
 
+/*
+ * ADSP 固件内存：yudi 厂商 DT 的 reserved-memory/adsp_region@9fd00000
+ * 为 0x9fd00000 + 0x3100000，与通用 SM8450 布局不同，先删除再重建。
+ *
+ * 注意：sm8450.dtsi 的 rmtfs_mem 也位于 0x9fd00000（0x280000，且带
+ * qcom,vmid = MSS_MSA）。若只删 adsp_mem 而不删 rmtfs_mem，二者同址会被
+ * dtc 合并成一个节点，ADSP 的 memory-region 会继承 "qcom,rmtfs-mem" 与
+ * vmid 属性，导致 ADSP 固件内存被当作 RMTFS/MSS 区处理。liuqin 同样是显式
+ * 删除 rmtfs_mem 后再重建 adsp_mem，这里保持一致。
+ */
+/delete-node/ &adsp_mem;
+/delete-node/ &rmtfs_mem;
+
 / {
 	model = "Xiaomi Pad 6 Max 14";
 	compatible = "xiaomi,yudi", "qcom,sm8475";
@@ -67,6 +80,20 @@
 			regulator-name = "vreg_s10b_1p8";
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
+			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+		};
+
+		/*
+		 * USB3/DP combo PHY 的 PLL 供电：厂商运行时 DT
+		 * ssphy@88e8000 的 vdd-supply = 0x234 = regulator-pm8350-l1
+		 * （0xcaa30~0xe09c0 = 0.83~0.92V）。主线 QMP combo PHY 的
+		 * vdda-pll-supply 对应这一路；电压范围照抄厂商 DT，避免在
+		 * 早期重新编程共享轨。
+		 */
+		vreg_l1b_0p9: ldo1 {
+			regulator-name = "vreg_l1b_0p9";
+			regulator-min-microvolt = <830000>;
+			regulator-max-microvolt = <920000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
 		};
 
@@ -190,6 +217,11 @@
 	 * 触发大量 arm-smmu context fault，并使 msm-mdss probe 超时(-110)。
 	 * 交给 ABL 关屏，让内核从干净状态初始化 DPU/DSI。
 	 */
+	adsp_mem: memory@9fd00000 {
+		reg = <0x0 0x9fd00000 0x0 0x3100000>;
+		no-map;
+	};
+
 	ramoops@a7000000 {
 		compatible = "ramoops";
 		reg = <0x0 0xa7000000 0x0 0x400000>;
@@ -244,6 +276,41 @@
 		gpio = <&tlmm 2 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
 	};
+
+	/*
+	 * CS35L43 的 VA/VP 供电占位。
+	 *
+	 * 证据：
+	 * 1) 厂商运行时 DT（yudi-hardware/device-tree/soc/i2c@880000、
+	 *    i2c@888000 下的 cs35l43@40..43，对应 DTBO fragment@42/43）
+	 *    完全没有 VA-supply / VP-supply，说明这两路电源不是由软件控制的
+	 *    PMIC LDO/BOOST，而是板上硬连的常开电源。
+	 * 2) 厂商 cs35l43_dlkm.ko 的 .rodata 里确实有 "VA"/"VP" 两个名字，
+	 *    probe 以 count=2 调 devm_regulator_bulk_get()，但全模块只导入
+	 *    regulator_bulk_enable/disable，没有 regulator_set_voltage，
+	 *    即驱动只做开关、不调压，与“常开固定电源”一致。
+	 *
+	 * 因此这里不能用某个猜测的 RPMh regulator 去替代；按 liuqin 项目
+	 * 同样的处理方式，用无 GPIO 的 always-on fixed regulator 满足主线
+	 * regulator core 的 bulk_get，电压取数据手册典型值，不代表实测 LDO。
+	 */
+	cs35l43_va: regulator-cs35l43-va {
+		compatible = "regulator-fixed";
+		regulator-name = "cs35l43_va";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	cs35l43_vp: regulator-cs35l43-vp {
+		compatible = "regulator-fixed";
+		regulator-name = "cs35l43_vp";
+		regulator-min-microvolt = <3700000>;
+		regulator-max-microvolt = <3700000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
 };
 
 /*
@@ -291,6 +358,25 @@
 	backlight-b@11 {
 		compatible = "ktz,ktz8866b";
 		reg = <0x11>;
+	};
+
+	/*
+	 * USB-C SBU/AUX 切换：厂商运行时 DT i2c@994000/fsa4480@42
+	 * （compatible "qcom,fsa4480-i2c"），dp_display 的 qcom,dp-aux-switch
+	 * 指向它。DP Alt Mode 下把 SBU 切到 AUX，外接屏的 AUX/HPD 才会通。
+	 */
+	typec-mux@42 {
+		compatible = "fcs,fsa4480";
+		reg = <0x42>;
+
+		mode-switch;
+		orientation-switch;
+
+		port {
+			fsa4480_sbu_mux: endpoint {
+				remote-endpoint = <&pmic_glink_sbu>;
+			};
+		};
 	};
 
 	/*
@@ -481,6 +567,12 @@
 };
 
 &usb_1_dwc3 {
+	/*
+	 * 注意：曾尝试改为 OTG + usb-role-switch + QMP USB3 PHY（为让 typec
+	 * supplier 链完整以协商 DP altmode），但该配置会导致 yudi 启动阶段
+	 * 黑屏且 USB 不枚举（疑似 dwc3/typec/combo-phy 启动期冲突）。已回退。
+	 * DP 外接屏需另行以可观测方式（pstore 抓 panic）逐步验证，勿直接启用。
+	 */
 	dr_mode = "peripheral";
 	maximum-speed = "high-speed";
 	phys = <&usb_1_hsphy>;
@@ -494,6 +586,53 @@
 	/* USB2 信号经 NXP eUSB2 repeater，必须挂在 hsphy 之下才会被上电/初始化 */
 	phys = <&nxp_eusb2_repeater>;
 	status = "okay";
+};
+
+/*
+ * USB3/DP combo PHY（厂商 ssphy@88e8000，compatible
+ * "qcom,usb-ssphy-qmp-dp-combo"）。DP 控制器 mdss_dp0 使用它的 DP 子 PHY，
+ * 与 USB3 共用。供电映射来自厂商运行时 DT：
+ *   vdd-supply  = pm8350_l1   (0x234, 0xcaa30~0xe09c0 = 0.83~0.92V)
+ *                 -> 主线 vdda-pll-supply
+ *   core-supply = pm8350c_l10 (0x233, 1.2V)
+ *                 -> 主线 vdda-phy-supply
+ * 该对应关系与 sm8450-hdk 的 vdda-phy=l6b_1p2 / vdda-pll=l1b_0p91 一致。
+ */
+&usb_1_qmpphy {
+	status = "okay";
+
+	vdda-phy-supply = <&vreg_l10c_1p2>;
+	vdda-pll-supply = <&vreg_l1b_0p9>;
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&usb3_phy_portselect_default>;
+};
+
+&usb_1_qmpphy_out {
+	remote-endpoint = <&pmic_glink_ss_in>;
+};
+
+&usb_1_dwc3_hs {
+	remote-endpoint = <&pmic_glink_hs_in>;
+};
+
+/*
+ * DisplayPort over USB-C（DP Alt Mode）。
+ * 厂商运行时 DT 的 dp_display@ae90000 /status = "ok"，qcom,dp-aux-switch
+ * 指向 fsa4480，usb-phy 指向 ssphy。外接屏数据走 QMP combo PHY 的 DP PHY，
+ * AUX/HPD 经 fsa4480 切到 SBU。主线上只需使能 DP 控制器并给出 lane 数，
+ * HPD 由 DP 控制器自身的 AUX block 处理。
+ *
+ * 注意：真正进入 DP Alt Mode 需要 pmic_glink_altmode 通知（依赖 ADSP），
+ * 且 SS 链路上还有一颗 Parade PS5169 redriver（主线无驱动），
+ * 因此仅靠本段 DTS 不足以点亮外接屏。
+ */
+&mdss_dp0 {
+	status = "okay";
+};
+
+&mdss_dp0_out {
+	data-lanes = <0 1>;
 };
 
 /*
@@ -550,6 +689,62 @@
 	};
 };
 
+/*
+ * USB-C 连接器 / DP Alt Mode。
+ *
+ * 厂商运行时 DT 有 /soc/qcom,pmic_glink（含 qcom,ucsi 与 qcom,altmode），
+ * 类型切换由 ADSP 上的充电 PD 完成，altmode 通知再驱动 fsa4480 与
+ * QMP combo PHY 的 orientation。这里按主线 pmic-glink 的写法接出连接器。
+ *
+ * 注意：ADSP remoteproc 目前认证失败（-22），pmic-glink 拿不到 PD 通道，
+ * 该连接器要等 ADSP 正常启动后才会真正生成 typec port。
+ */
+/ {
+	pmic-glink {
+		compatible = "qcom,sm8475-pmic-glink",
+			     "qcom,sm8450-pmic-glink",
+			     "qcom,pmic-glink";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		connector@0 {
+			compatible = "usb-c-connector";
+			reg = <0>;
+			power-role = "dual";
+			data-role = "dual";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					pmic_glink_hs_in: endpoint {
+						remote-endpoint = <&usb_1_dwc3_hs>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+
+					pmic_glink_ss_in: endpoint {
+						remote-endpoint = <&usb_1_qmpphy_out>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+
+					pmic_glink_sbu: endpoint {
+						remote-endpoint = <&fsa4480_sbu_mux>;
+					};
+				};
+			};
+		};
+	};
+};
+
 &tlmm {
 	wlan_en_state: wlan-en-state {
 		pins = "gpio80";
@@ -581,6 +776,20 @@
 		output-low;
 		bias-disable;
 	};
+
+	/*
+	 * QMP combo PHY 的 port-select 输入（USB3/DP 复用时的 lane 方向）。
+	 * 取自厂商运行时 DT pinctrl@f000000/usb_phy_ps/usb3phy_portselect_default：
+	 * gpio91、function "usb_phy"、drive-strength 2、bias-pull-down。
+	 * 与 liuqin 相同，但引脚号来自 yudi 自己的 DT。
+	 */
+	usb3_phy_portselect_default: usb3-phy-portselect-state {
+		pins = "gpio91";
+		function = "usb_phy";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
 };
 
 / {
@@ -648,4 +857,198 @@
 			};
 		};
 	};
+};
+
+/*
+ * 音频探测阶段：只使能 I2C15/I2C17 两条扬声器功放总线，用于读取
+ * CS35L43 的 DEVID/CHIP_ID，为驱动适配收集证据。DSP/TDM 暂不接入。
+ * 引脚沿用 sm8450.dtsi 的 qup15(gpio56/57)、qup17(gpio64/65)。
+ */
+&gpi_dma2 {
+	status = "okay";
+};
+
+&qupv3_id_2 {
+	status = "okay";
+};
+
+&i2c15 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	/* 4× CS35L43：上方左右声道（原厂 DTBO i2c@880000） */
+	spk_tlh: speaker-amp@40 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x40>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "TLH";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 1 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <107 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_tll: speaker-amp@41 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x41>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "TLL";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 3 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <63 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_trl: speaker-amp@42 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x42>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "TRL";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 103 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <109 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_trh: speaker-amp@43 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x43>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "TRH";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 106 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <104 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+};
+
+&i2c17 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	/* 4× CS35L43：下方左右声道（原厂 DTBO i2c@888000） */
+	spk_blh: speaker-amp@40 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x40>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "BLH";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 87 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <88 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_bll: speaker-amp@41 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x41>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "BLL";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 108 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <89 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_brl: speaker-amp@42 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x42>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "BRL";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <90 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+
+	spk_brh: speaker-amp@43 {
+		compatible = "cirrus,cs35l43";
+		reg = <0x43>;
+		#sound-dai-cells = <1>;
+		sound-name-prefix = "BRH";
+
+		VA-supply = <&cs35l43_va>;
+		VP-supply = <&cs35l43_vp>;
+
+		reset-gpios = <&tlmm 128 GPIO_ACTIVE_HIGH>;
+		interrupt-parent = <&tlmm>;
+		interrupts = <129 IRQ_TYPE_LEVEL_LOW>;
+
+		cirrus,boost-peak-milliamp = <4000>;
+		cirrus,boost-ind-nanohenry = <1000>;
+		cirrus,boost-cap-microfarad = <15>;
+		cirrus,asp-sdout-hiz = <3>;
+		cirrus,gpio2-src-select = <4>;
+	};
+};
+
+/*
+ * ADSP：固件使用 yudi 原厂 split 镜像（modem 分区 image/adsp.mdt + adsp.bNN），
+ * 已安装到 /lib/firmware/qcom/sm8475/。adsp_mem 使用 yudi 厂商 DT 的地址。
+ */
+&remoteproc_adsp {
+	firmware-name = "qcom/sm8475/adsp.mdt";
+	status = "okay";
 };
