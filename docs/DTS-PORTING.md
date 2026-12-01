@@ -411,3 +411,20 @@ bash scripts/mk-boot-diag.sh
   `-110` 是下游现象。
 - 驱动最终态：probe 置 SAFE，按 typec_mux/typec_switch 收到的 altmode 状态切换（不强制直通）。
 - 后续若继续 DP：需从 ADSP PD 固件/配置或 pmic-glink altmode 消息侧排查，mainline 可调空间有限。
+
+## 电源键与休眠唤醒（2026-12-02）
+
+- 现象：熄屏/待机后按电源键无法唤醒。
+- 根因：yudi DTS 未 `#include "pmk8350.dtsi"`，且 SoC dtsi 中 `&pon_pwrkey` 默认
+  `status = "disabled"`，导致 PMIC 电源键驱动 `pm8941-pwrkey` 从未 probe
+  （无 Power Button 输入设备、无唤醒源）。
+- 修复：
+  - `#include "pmk8350.dtsi"`（默认 SID 0，与 vendor `spmi/qcom,pmk8350@0` 一致）；
+  - `&pon_pwrkey { status = "okay"; }`。驱动自带 `device_init_wakeup(...,1)` 与
+    `enable_irq_wake`，无需额外 `wakeup-source`。
+- 验证（v80）：
+  - `input: pmic_pwrkey` 注册成功；`/sys/kernel/debug/wakeup_sources` 含 pwrkey；
+  - `systemctl suspend` 后按电源键可唤醒：dmesg 见
+    `PM: suspend entry (s2idle/deep)` → `PM: suspend exit`；
+  - **s2idle 与 deep 两种模式实测都能正常恢复**。
+- 说明：默认 `mem_sleep` 仍为 `deep`；如需更保守可 `echo s2idle > /sys/power/mem_sleep`。
