@@ -350,3 +350,49 @@ bash scripts/mk-boot-diag.sh
 
 - 可启动镜像：`output/boot/boot-yudi-v75-adspfix.img`（ADSP 修复 + 内置屏 + Wi-Fi/USB 调试）。
 - 有效 DTS 改动仅两处：`delete-node/ &rmtfs_mem`（ADSP 修复）、DP/QMP/fsa4480 节点启用。
+
+### 4. 黑屏日志通道结论（2026-12-01 实测，修正上文“用 pstore 抓”）
+
+- pstore/ramoops：`ramoops@a7000000` 可注册（`console [ramoops-1] enabled`），但**跨重启不保留**
+  （两次干净 v75 重启后 `/sys/fs/pstore` 均为空，systemd 归档目录也空）。
+- logfs 通道（initramfs 写 `/dev/sda13`(LOGFS)/`dmesg.log`）可用，但**每次启动覆盖**，
+  且该 dump 由 initramfs 触发；v77 的挂死发生在内置驱动 initcall 阶段（早于 initramfs），
+  因此 logfs 也抓不到。
+- 屏上 `earlycon=simplefb`：只在 **stock dtb-03(capep) 基底让 ABL 画 splash(0xb8000000)** 时可用；
+  主线 DTB 下全黑。抓早期 initcall 挂死需走 `scripts/mk-diag-boot.sh` 诊断链。
+
+## PS5169 外接 DP redriver 移植（2026-12-01 起）
+
+### 硬件与 DT
+
+- 位置：`i2c@a84000/ps5169@28`，`compatible = "mi,ps5169"`，I2C 地址 **0x28**。
+- `mi,ps5169-enable = <60 58 0>`（enable GPIO），`qcom,cc_orientatoin = <60 91 0>`（orientation GPIO）。
+- 引脚：`pinctrl-0/1` = `ps5169_en_active`/`ps5169_en_sleep`。
+- 作用：USB3/DP 线性 redriver，vendor 的 `ucsi_glink` 依赖它在 DP altmode 下切换通道/均衡。
+  很可能是当前 altmode 未上报 DisplayPort 的硬前置。
+
+### 参考实现（已存入仓库）
+
+- `kernel/files/reference/ps5169-lineage-moto-sm8475.c`：LineageOS motorola sm8475 的
+  vendor 风格驱动（502 行），含完整寄存器映射（0x50–0x5e DP/USB TX EQ、gain 等）、
+  `enable_gpio`/`orientation_gpio` 控制、以及基于 `ucsi_glink`/`redriver` 的 UCSI 事件切换。
+- `kernel/files/reference/ps5169-upstream-patch.txt`：上游主线补丁
+  `drivers/usb/typec/mux/ps5169.c`（Esteban Urrutia），用 `typec_mux` + `drm_aux_bridge`。
+
+### 移植方案
+
+1. 以 LineageOS 驱动为寄存器/时序权威，改造成主线 API：
+   - 用 `typec_switch`/`typec_mux` 注册替代 vendor `redriver_register`；
+   - 用主线 `pmic-glink` altmode（本仓库 `drivers/soc/qcom/pmic_glink_altmode.c` 已有 `dp_alt`）
+     的 DP 通知回调驱动 PS5169 进入 DP/USB 模式，替代 vendor `ucsi_glink`；
+   - 保留 `enable_gpio`/`orientation_gpio` 读取与上电时序。
+2. 板级 DTS 增加 `ps5169@28` 节点（映射 vendor 的消歧：enable 60/58、orientation 60/91、
+   pinctrl、reg 0x28），并让 typec altmode 依赖它就绪。
+3. 内核配置新增 `CONFIG_TYPEC_MUX_PS5169`（M），先做模块，避免影响启动。
+4. 目标验证顺序：模块 probe 成功 → 插 DP 显示器后 altmode 上报 0xff01 → DP PHY 不再 -110
+   → `card0-DP-1` connected + 读 EDID。
+
+### 观测约束
+
+- 调试 PS5169 期间不得改动 dwc3 为 OTG（会黑屏且无日志）；保持 v75 的 USB2-only。
+- 若需早期日志，改用 stock dtb-03 诊断链；常规功能验证走 Wi-Fi SSH（IP 会变，用 USB 192.168.42.2）。
