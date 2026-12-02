@@ -1,0 +1,5 @@
+[org/gnome/settings-daemon/plugins/power]
+# 电源键短按进入待机。默认值在 yudi 上表现为关机/无响应，
+# 根因是 gsd-media-keys 在 Wayland 下持有 handle-power-key inhibitor
+# 却抓不到按键，详见 docs/TROUBLESHOOTING.md。
+power-button-action='suspend'

@@ -11,25 +11,36 @@ Ubuntu 26.04 + Mainline Linux 方案，移植到 **Xiaomi Pad 6 Max 14（yudi，
 本仓库只包含 **源码改动、构建脚本、调试工具与文档**，不包含内核镜像、boot 镜像、
 厂商固件与任何设备专属数据（MAC / 序列号 / 校准数据）。
 
-## 当前状态（2026-12-01）
+## 当前状态（2026-12-02）
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
 | 内核启动 | ✅ | Linux 6.17.0-rc1（liuqin-6.17 @ `ed0dad5d2`）+ yudi 适配 |
 | 显示 | ✅ | DRM/MSM + `panel-xiaomi-m80`，2880×1800@120Hz，DSC |
-| 背光 | ✅ | ktz8866（含 ABL 遗留 PWM_EN 位清理） |
+| 背光 | ✅ | ktz8866（含 ABL 遗留 PWM_EN 位清理）；开机中等亮度 |
 | GPU | ✅ | Adreno 730，freedreno/msm 硬件加速 |
 | 触摸 | ✅ | Novatek NT36532 on SPI4；坐标转置已固化进驱动（v67） |
 | Wi-Fi | ✅ | WCN6855（ath11k，PCIe） |
+| 蓝牙 | ✅ | WCN6855，DTS `local-bd-address` 修复后 controller 正常 |
 | USB 控制台 | ✅ | USB gadget ACM（`/dev/ttyACM0`） |
 | GDM / GNOME / Wayland | ✅ | Ubuntu 26.04 登录界面与桌面 |
+| 电源键 / 合盖待机 | ✅ | 短按待机、再按唤醒；合盖待机、开盖唤醒 |
+| Suspend | ✅ | s2idle 与 deep 均验证可唤醒 |
+| 双系统切换 | ✅ | Ubuntu 桌面图标 ↔ Android Magisk 模块“操作”按钮 |
 | 音频 | ❓ | 未验证 |
-| 蓝牙 | ❓ | 未验证 |
 | 传感器 / 自动旋转 | ❓ | iio-sensor-proxy 未启用 |
 | 手写笔 | ❓ | 输入设备可枚举，坐标映射待实测 |
-| 摄像头 / Suspend | ❓ | 未验证 |
+| 摄像头 | ❓ | 未验证 |
 
 > ✅ = 实机验证通过；❓ = 尚未验证，不代表可用。
+
+## 按场景查阅
+
+- **从零刷入另一台设备**：[docs/INSTALL-QUICKSTART.md](docs/INSTALL-QUICKSTART.md)
+- **遇到黑屏/电源键/蓝牙等问题**：[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
+- **Android ↔ Ubuntu 双系统**：[docs/DUALBOOT.md](docs/DUALBOOT.md)
+- **蓝牙 BD 地址**：[docs/BLUETOOTH.md](docs/BLUETOOTH.md)
+- **网络固定 MAC/IP**：[docs/NETWORK-config.md](docs/NETWORK-config.md)
 
 ## 仓库结构
 
