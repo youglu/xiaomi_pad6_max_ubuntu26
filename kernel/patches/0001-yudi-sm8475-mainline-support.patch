@@ -1,8 +1,8 @@
 diff --git a/arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dts b/arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dts
-index eaea85802..fe97c73e5 100644
+index eaea85802..a84517b12 100644
 --- a/arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dts
 +++ b/arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dts
-@@ -1,320 +1,120 @@
+@@ -1,320 +1,154 @@
  // SPDX-License-Identifier: GPL-2.0-only
  /*
 - * Copyright (c) 2025, The Linux Foundation. All rights reserved.
@@ -28,6 +28,8 @@ index eaea85802..fe97c73e5 100644
 -#include <dt-bindings/arm/qcom,ids.h>
 +#include <dt-bindings/clock/qcom,gcc-sm8450.h>
 +#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/input/linux-event-codes.h>
  #include <dt-bindings/pinctrl/qcom,pmic-gpio.h>
  #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 -#include <dt-bindings/leds/common.h>
@@ -38,11 +40,21 @@ index eaea85802..fe97c73e5 100644
 -#include "pm8350b.dtsi"
  #include "pm8350c.dtsi"
 -#include "pm8450.dtsi"
--#include "pmk8350.dtsi"
+ #include "pmk8350.dtsi"
 -#include "pmr735a.dtsi"
--
--/delete-node/ &adsp_mem;
--/delete-node/ &rmtfs_mem;
+ 
++/*
++ * ADSP 固件内存：yudi 厂商 DT 的 reserved-memory/adsp_region@9fd00000
++ * 为 0x9fd00000 + 0x3100000，与通用 SM8450 布局不同，先删除再重建。
++ *
++ * 注意：sm8450.dtsi 的 rmtfs_mem 也位于 0x9fd00000（0x280000，且带
++ * qcom,vmid = MSS_MSA）。若只删 adsp_mem 而不删 rmtfs_mem，二者同址会被
++ * dtc 合并成一个节点，ADSP 的 memory-region 会继承 "qcom,rmtfs-mem" 与
++ * vmid 属性，导致 ADSP 固件内存被当作 RMTFS/MSS 区处理。liuqin 同样是显式
++ * 删除 rmtfs_mem 后再重建 adsp_mem，这里保持一致。
++ */
+ /delete-node/ &adsp_mem;
+ /delete-node/ &rmtfs_mem;
 -/delete-node/ &xbl_ramdump_mem;
 -/delete-node/ &xbl_sc_mem;
  
@@ -114,8 +126,12 @@ index eaea85802..fe97c73e5 100644
 +		/*
 +		 * 面板是唯一可用的早期日志通道。四段缺一不可，详见
 +		 * drivers/tty/serial/earlycon-simplefb.c 的文件头注释。
++		 *
++		 * 不再禁用 simplefb 驱动：earlycon 实测输出到 "I/O port 0x0"
++		 * 无效，屏幕在 msm/fbcon 接管前完全黑屏。让 simplefb 驱动接管
++		 * 下面的 /chosen/framebuffer，fbcon 可在开机 2-3 秒显示日志与 logo。
 +		 */
-+		bootargs = "earlycon=simplefb keep_bootcon console=tty0 initcall_blacklist=simplefb_driver_init ignore_loglevel loglevel=8 clk_ignore_unused pd_ignore_unused rootwait hung_task_panic=1 softlockup_panic=1 panic=0";
++		bootargs = "earlycon=simplefb keep_bootcon console=tty0 ignore_loglevel loglevel=8 clk_ignore_unused pd_ignore_unused rootwait hung_task_panic=1 softlockup_panic=1 panic=0";
  
 -		splash_region@b8000000 {
 +		framebuffer: framebuffer@b8000000 {
@@ -194,11 +210,7 @@ index eaea85802..fe97c73e5 100644
 -		wlan-enable-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
 -		bt-enable-gpios = <&tlmm 81 GPIO_ACTIVE_HIGH>;
 -		swctrl-gpios = <&tlmm 82 GPIO_ACTIVE_HIGH>;
-+			width = <2880>;
-+			height = <1800>;
-+			stride = <(2880 * 4)>;
-+			format = "a8r8g8b8";
- 
+-
 -		vddio-supply = <&pm8350_s10>;
 -		vddaon-supply = <&pmr735a_s2>;
 -		vddpmu-supply = <&pm8350_s11>;
@@ -220,7 +232,11 @@ index eaea85802..fe97c73e5 100644
 -			vreg_pmu_wlcx_0p8: ldo2 {
 -				regulator-name = "vreg_pmu_wlcx_0p8";
 -			};
--
++			width = <2880>;
++			height = <1800>;
++			stride = <(2880 * 4)>;
++			format = "a8r8g8b8";
+ 
 -			vreg_pmu_wlmx_0p8: ldo3 {
 -				regulator-name = "vreg_pmu_wlmx_0p8";
 -			};
@@ -293,8 +309,9 @@ index eaea85802..fe97c73e5 100644
 +			regulator-name = "vreg_s10b_1p8";
  			regulator-min-microvolt = <1800000>;
  			regulator-max-microvolt = <1800000>;
--		};
--
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 
 -		pm8350_s11: smps11 {
 -			regulator-name = "pm8350_s11";
 -			regulator-min-microvolt = <382000>;
@@ -309,8 +326,17 @@ index eaea85802..fe97c73e5 100644
 -
 -		pm8350_l1: ldo1 {
 -			regulator-name = "pm8350_l1";
--			regulator-min-microvolt = <830000>;
--			regulator-max-microvolt = <920000>;
++		/*
++		 * USB3/DP combo PHY 的 PLL 供电：厂商运行时 DT
++		 * ssphy@88e8000 的 vdd-supply = 0x234 = regulator-pm8350-l1
++		 * （0xcaa30~0xe09c0 = 0.83~0.92V）。主线 QMP combo PHY 的
++		 * vdda-pll-supply 对应这一路；电压范围照抄厂商 DT，避免在
++		 * 早期重新编程共享轨。
++		 */
++		vreg_l1b_0p9: ldo1 {
++			regulator-name = "vreg_l1b_0p9";
+ 			regulator-min-microvolt = <830000>;
+ 			regulator-max-microvolt = <920000>;
  			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
  		};
  
@@ -382,7 +408,7 @@ index eaea85802..fe97c73e5 100644
  			regulator-min-microvolt = <1200000>;
  			regulator-max-microvolt = <1304000>;
  			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-@@ -325,399 +125,262 @@ regulators-1 {
+@@ -325,399 +159,328 @@ regulators-1 {
  		compatible = "qcom,pm8350c-rpmh-regulators";
  		qcom,pmic-id = "c";
  
@@ -471,9 +497,9 @@ index eaea85802..fe97c73e5 100644
 -			regulator-name = "pm8350c_l5";
 -			regulator-min-microvolt = <1620000>;
 -			regulator-max-microvolt = <3300000>;
- 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
- 		};
- 
+-			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+-		};
+-
 -		pm8350c_l6: ldo6 {
 -			regulator-name = "pm8350c_l6";
 -			regulator-min-microvolt = <1800000>;
@@ -492,9 +518,9 @@ index eaea85802..fe97c73e5 100644
 -			regulator-name = "pm8350c_l8";
 -			regulator-min-microvolt = <1800000>;
 -			regulator-max-microvolt = <2000000>;
--			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
--		};
--
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 
 -//		pm8350c_l9: ldo9 {
 -//			regulator-name = "pm8350c_l9";
 -//			regulator-min-microvolt = <3300000>;
@@ -510,7 +536,7 @@ index eaea85802..fe97c73e5 100644
  			regulator-max-microvolt = <1304000>;
  			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
  		};
--
+ 
 -		pm8350c_l11: ldo11 {
 -			regulator-name = "pm8350c_l11";
 -			regulator-min-microvolt = <2400000>;
@@ -583,7 +609,12 @@ index eaea85802..fe97c73e5 100644
 -			regulator-min-microvolt = <1800000>;
 -			regulator-max-microvolt = <1800000>;
 -			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
--		};
++		/* WCD938x mic-bias 供电（liuqin abl-final-fdt phandle 0x30c） */
++		pm8350c_bob: bob {
++			regulator-name = "pm8350c_bob";
++			regulator-min-microvolt = <3000000>;
++			regulator-max-microvolt = <3980000>;
+ 		};
  	};
  
 +	/* PMR735A（pmic-id e）：WCN6855 的 aon 与天线切换供电，范围取自运行时 DT */
@@ -672,9 +703,6 @@ index eaea85802..fe97c73e5 100644
  
 -&gpu {
 -	status = "okay";
--
--	zap-shader {
--		firmware-name = "qcom/sm8475/yudi/a730_zap.mbn";
 +/*
 + * 早期日志通道（证据均来自本机，不是推测）：
 + *
@@ -701,6 +729,13 @@ index eaea85802..fe97c73e5 100644
 +	 * 触发大量 arm-smmu context fault，并使 msm-mdss probe 超时(-110)。
 +	 * 交给 ABL 关屏，让内核从干净状态初始化 DPU/DSI。
 +	 */
++	adsp_mem: memory@9fd00000 {
++		reg = <0x0 0x9fd00000 0x0 0x3100000>;
++		no-map;
++	};
+ 
+-	zap-shader {
+-		firmware-name = "qcom/sm8475/yudi/a730_zap.mbn";
 +	ramoops@a7000000 {
 +		compatible = "ramoops";
 +		reg = <0x0 0xa7000000 0x0 0x400000>;
@@ -711,6 +746,8 @@ index eaea85802..fe97c73e5 100644
  };
  
 -&gpi_dma0 {
+-	status = "okay";
+-};
 +&ufs_mem_hc {
 +	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
 +
@@ -718,19 +755,19 @@ index eaea85802..fe97c73e5 100644
 +	vcc-max-microamp = <1100000>;
 +	vccq-supply = <&vreg_l9b_1p2>;
 +	vccq-max-microamp = <1200000>;
-+
- 	status = "okay";
- };
  
 -&gpi_dma1 {
-+&ufs_mem_phy {
-+	vdda-phy-supply = <&vreg_l5b_0p88>;
-+	vdda-pll-supply = <&vreg_l10c_1p2>;
-+
  	status = "okay";
  };
  
 -&gpi_dma2 {
++&ufs_mem_phy {
++	vdda-phy-supply = <&vreg_l5b_0p88>;
++	vdda-pll-supply = <&vreg_l10c_1p2>;
++
++	status = "okay";
++};
++
 +/*
 + * 显示子系统：m80_42_02_0a 双 DSI 面板。
 + *
@@ -757,6 +794,41 @@ index eaea85802..fe97c73e5 100644
 +		regulator-max-microvolt = <1300000>;
 +		gpio = <&tlmm 2 GPIO_ACTIVE_HIGH>;
 +		enable-active-high;
++	};
++
++	/*
++	 * CS35L43 的 VA/VP 供电占位。
++	 *
++	 * 证据：
++	 * 1) 厂商运行时 DT（yudi-hardware/device-tree/soc/i2c@880000、
++	 *    i2c@888000 下的 cs35l43@40..43，对应 DTBO fragment@42/43）
++	 *    完全没有 VA-supply / VP-supply，说明这两路电源不是由软件控制的
++	 *    PMIC LDO/BOOST，而是板上硬连的常开电源。
++	 * 2) 厂商 cs35l43_dlkm.ko 的 .rodata 里确实有 "VA"/"VP" 两个名字，
++	 *    probe 以 count=2 调 devm_regulator_bulk_get()，但全模块只导入
++	 *    regulator_bulk_enable/disable，没有 regulator_set_voltage，
++	 *    即驱动只做开关、不调压，与“常开固定电源”一致。
++	 *
++	 * 因此这里不能用某个猜测的 RPMh regulator 去替代；按 liuqin 项目
++	 * 同样的处理方式，用无 GPIO 的 always-on fixed regulator 满足主线
++	 * regulator core 的 bulk_get，电压取数据手册典型值，不代表实测 LDO。
++	 */
++	cs35l43_va: regulator-cs35l43-va {
++		compatible = "regulator-fixed";
++		regulator-name = "cs35l43_va";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++	cs35l43_vp: regulator-cs35l43-vp {
++		compatible = "regulator-fixed";
++		regulator-name = "cs35l43_vp";
++		regulator-min-microvolt = <3700000>;
++		regulator-max-microvolt = <3700000>;
++		regulator-always-on;
++		regulator-boot-on;
 +	};
 +};
 +
@@ -817,6 +889,25 @@ index eaea85802..fe97c73e5 100644
 +		compatible = "ktz,ktz8866b";
 +		reg = <0x11>;
 +	};
++
++	/*
++	 * USB-C SBU/AUX 切换：厂商运行时 DT i2c@994000/fsa4480@42
++	 * （compatible "qcom,fsa4480-i2c"），dp_display 的 qcom,dp-aux-switch
++	 * 指向它。DP Alt Mode 下把 SBU 切到 AUX，外接屏的 AUX/HPD 才会通。
++	 */
++	typec-mux@42 {
++		compatible = "fcs,fsa4480";
++		reg = <0x42>;
++
++		mode-switch;
++		orientation-switch;
++
++		port {
++			fsa4480_sbu_mux: endpoint {
++				remote-endpoint = <&pmic_glink_sbu>;
++			};
++		};
++	};
  
 -	nxp_eusb2_repeater: eusb2_repeater@4f {
 +	/*
@@ -841,7 +932,7 @@ index eaea85802..fe97c73e5 100644
 -		qcom,param-override-seq = <0x40 0x06 0x01 0x07 0x65 0x08 0x03 0x0a>;
 -		qcom,param-override-seq-host = <0x30 0x06 0x00 0x07 0x64 0x08 0x03 0x0a>;
 -	};
--
+ 
 -	/* ktz8866@11 ktz,ktz8866b */
 -	backlight-b@11 {
 -		compatible = "kinetic,ktz8866b";
@@ -853,35 +944,13 @@ index eaea85802..fe97c73e5 100644
 -		kinetic,current-ramp-delay-ms = <128>;
 -		kinetic,led-enable-ramp-delay-ms = <1>;
 -		kinetic,enable-lcd-bias;
- 
 +		qcom,param-override-seq = <0x40 0x06 0x01 0x07
 +					   0x65 0x08 0x03 0x0a>;
 +		qcom,param-override-seq-host = <0x30 0x06 0x00 0x07
 +						0x64 0x08 0x03 0x0a>;
- 	};
- };
++	};
++};
  
--//&i2c9 {
--//	clock-frequency = <1000000>;
--//	status = "okay";
--//
--//	/* nq@28 qcom,sn-nci */
--//};
--
--//&spi13 {
--//	clock-frequency = <50000000>;
--//	status = "okay";
--//
--//	/* ir-spi@0 ir-spi */
--//};
--
--//&i2c15 {
--//	clock-frequency = <1000000>;
--//	status = "okay";
--//
--//	/* cs35l41@40 cirrus,cs35l41 */
--//	/* cs35l41@42 cirrus,cs35l41 */
--//};
 +/* 复位脚配置取自运行时 DT pm8350c@2/pinctrl@8800/eusb2_reset_ctrl */
 +&pm8350c_gpios {
 +	eusb2_reset_default: eusb2-reset-state {
@@ -892,25 +961,45 @@ index eaea85802..fe97c73e5 100644
 +		output-enable;
 +		bias-disable;
 +		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
-+	};
-+};
- 
- &mdss {
- 	status = "okay";
+ 	};
  };
  
+-//&i2c9 {
+-//	clock-frequency = <1000000>;
+-//	status = "okay";
+-//
+-//	/* nq@28 qcom,sn-nci */
+-//};
++&mdss {
++	status = "okay";
++};
+ 
+-//&spi13 {
+-//	clock-frequency = <50000000>;
+-//	status = "okay";
+-//
+-//	/* ir-spi@0 ir-spi */
+-//};
 +&dispcc {
 +	status = "okay";
 +};
-+
+ 
+-//&i2c15 {
+-//	clock-frequency = <1000000>;
+-//	status = "okay";
+-//
+-//	/* cs35l41@40 cirrus,cs35l41 */
+-//	/* cs35l41@42 cirrus,cs35l41 */
+-//};
 +&mdss_dsi0_phy {
 +	status = "okay";
 +};
-+
+ 
+-&mdss {
 +&mdss_dsi1_phy {
-+	status = "okay";
-+};
-+
+ 	status = "okay";
+ };
+ 
 +/* DSI0 为主链路（厂商 qcom,dsi-ctrl-num = <0 1>，第 15810 行） */
  &mdss_dsi0 {
 -	vdda-supply = <&pm8350c_l10>;
@@ -965,7 +1054,7 @@ index eaea85802..fe97c73e5 100644
  
  		ports {
  			#address-cells = <1>;
-@@ -725,238 +388,264 @@ ports {
+@@ -725,238 +488,1045 @@ ports {
  
  			port@0 {
  				reg = <0>;
@@ -1038,11 +1127,15 @@ index eaea85802..fe97c73e5 100644
 +&spi4 {
  	status = "okay";
 -};
--
+ 
 -&pcieport0 {
 -	wifi@0 {
 -		compatible = "pci17cb,1103";
 -		reg = <0x10000 0x0 0x0 0x0 0x0>;
++	touchscreen@0 {
++		compatible = "novatek,NVT-ts-spi";
++		reg = <0>;
++		spi-max-frequency = <9600000>;
  
 -		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
 -		vddaon-supply = <&vreg_pmu_aon_0p8>;
@@ -1053,28 +1146,6 @@ index eaea85802..fe97c73e5 100644
 -		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
 -		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
 -		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
--
--	};
--};
--
--&pcie0_phy {
--	vdda-phy-supply = <&pm8350_l5>;
--	vdda-pll-supply = <&pm8350c_l10>;
--	status = "okay";
--};
-+	touchscreen@0 {
-+		compatible = "novatek,NVT-ts-spi";
-+		reg = <0>;
-+		spi-max-frequency = <9600000>;
- 
--&pm8350_gpios {
--	vol_up_n: vol-up-n-state {
--		pins = "gpio6";
--		function = "normal";
--		power-source = <1>;
--		bias-pull-up;
--	};
--};
 +		novatek,irq-gpio = <&tlmm 21 IRQ_TYPE_EDGE_RISING>;
 +		novatek,swrst-n8-addr = <0x1fb43e>;
 +		novatek,pen-support;
@@ -1083,6 +1154,34 @@ index eaea85802..fe97c73e5 100644
 +		 * 由驱动 nvt_rotate_xy() 统一转置并按量程换算，这里不再叠加
 +		 * touchscreen-inverted-x/y。
 +		 */
+ 
++		firmware-name = "novatek/yudi/novatek_nt36532_m80_fw_csot.bin";
++		/*
++		 * 暂不引用面板：fw_devlink 会把 panel 当成 SPI 控制器的 supplier，
++		 * 导致 spi4 永远不 probe。面板在触摸之前已经 prepare 完成，
++		 * 固件在 probe 时直接下发即可。
++		 */
+ 	};
+ };
+ 
+-&pcie0_phy {
+-	vdda-phy-supply = <&pm8350_l5>;
+-	vdda-pll-supply = <&pm8350c_l10>;
++/* Adreno 730 GPU（zap 固件从 initramfs 的 qcom/a730_zap.mbn 加载） */
++&gpu {
+ 	status = "okay";
+ };
+ 
+-&pm8350_gpios {
+-	vol_up_n: vol-up-n-state {
+-		pins = "gpio6";
+-		function = "normal";
+-		power-source = <1>;
+-		bias-pull-up;
+-	};
++&gmu {
++	status = "okay";
+ };
  
 -&pm8350c_gpios {
 -	eusb2_reset_ctrl_default: eusb2_reset_ctrl_default {
@@ -1093,28 +1192,7 @@ index eaea85802..fe97c73e5 100644
 -		bias-disable;
 -		power-source = <1>;	/* 1.8V */
 -		qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
-+		firmware-name = "novatek/yudi/novatek_nt36532_m80_fw_csot.bin";
-+		/*
-+		 * 暂不引用面板：fw_devlink 会把 panel 当成 SPI 控制器的 supplier，
-+		 * 导致 spi4 永远不 probe。面板在触摸之前已经 prepare 完成，
-+		 * 固件在 probe 时直接下发即可。
-+		 */
- 	};
- };
- 
--&pon_resin {
--	linux,code = <KEY_VOLUMEDOWN>;
-+/* Adreno 730 GPU（zap 固件从 initramfs 的 qcom/a730_zap.mbn 加载） */
-+&gpu {
- 	status = "okay";
- };
- 
--&pon_pwrkey {
-+&gmu {
- 	status = "okay";
- };
- 
--&qupv3_id_0 {
+-	};
 +/*
 + * USB2 gadget（无屏调试用）：USB 网络 + SSH。
 + * 以下电压/型号均取自 yudi 运行时 DT（/sys/firmware/fdt）：
@@ -1126,11 +1204,18 @@ index eaea85802..fe97c73e5 100644
 +&usb_1 {
 +	/* USB2-only（同 sm8450-xiaomi-cupid 的 USB2 配置） */
 +	qcom,select-utmi-as-pipe-clk;
- 	status = "okay";
++	status = "okay";
  };
  
--&qupv3_id_1 {
+-&pon_resin {
+-	linux,code = <KEY_VOLUMEDOWN>;
 +&usb_1_dwc3 {
++	/*
++	 * 注意：曾尝试改为 OTG + usb-role-switch + QMP USB3 PHY（为让 typec
++	 * supplier 链完整以协商 DP altmode），但该配置会导致 yudi 启动阶段
++	 * 黑屏且 USB 不枚举（疑似 dwc3/typec/combo-phy 启动期冲突）。已回退。
++	 * DP 外接屏需另行以可观测方式（pstore 抓 panic）逐步验证，勿直接启用。
++	 */
 +	dr_mode = "peripheral";
 +	maximum-speed = "high-speed";
 +	phys = <&usb_1_hsphy>;
@@ -1138,7 +1223,7 @@ index eaea85802..fe97c73e5 100644
  	status = "okay";
  };
  
--&qupv3_id_2 {
+-&pon_pwrkey {
 +&usb_1_hsphy {
 +	vdd-supply = <&vreg_l5b_0p88>;
 +	vdda12-supply = <&vreg_l10c_1p2>;
@@ -1147,10 +1232,64 @@ index eaea85802..fe97c73e5 100644
  	status = "okay";
  };
  
--&remoteproc_adsp {
+-&qupv3_id_0 {
++/*
++ * USB3/DP combo PHY（厂商 ssphy@88e8000，compatible
++ * "qcom,usb-ssphy-qmp-dp-combo"）。DP 控制器 mdss_dp0 使用它的 DP 子 PHY，
++ * 与 USB3 共用。供电映射来自厂商运行时 DT：
++ *   vdd-supply  = pm8350_l1   (0x234, 0xcaa30~0xe09c0 = 0.83~0.92V)
++ *                 -> 主线 vdda-pll-supply
++ *   core-supply = pm8350c_l10 (0x233, 1.2V)
++ *                 -> 主线 vdda-phy-supply
++ * 该对应关系与 sm8450-hdk 的 vdda-phy=l6b_1p2 / vdda-pll=l1b_0p91 一致。
++ */
++&usb_1_qmpphy {
+ 	status = "okay";
++
++	vdda-phy-supply = <&vreg_l10c_1p2>;
++	vdda-pll-supply = <&vreg_l1b_0p9>;
++
++	pinctrl-names = "default";
++	pinctrl-0 = <&usb3_phy_portselect_default>;
+ };
+ 
+-&qupv3_id_1 {
 -	status = "okay";
++&usb_1_qmpphy_out {
++	remote-endpoint = <&pmic_glink_ss_in>;
+ };
+ 
+-&qupv3_id_2 {
+-	status = "okay";
++&usb_1_dwc3_hs {
++	remote-endpoint = <&pmic_glink_hs_in>;
+ };
+ 
+-&remoteproc_adsp {
++/*
++ * DisplayPort over USB-C（DP Alt Mode）。
++ * 厂商运行时 DT 的 dp_display@ae90000 /status = "ok"，qcom,dp-aux-switch
++ * 指向 fsa4480，usb-phy 指向 ssphy。外接屏数据走 QMP combo PHY 的 DP PHY，
++ * AUX/HPD 经 fsa4480 切到 SBU。主线上只需使能 DP 控制器并给出 lane 数，
++ * HPD 由 DP 控制器自身的 AUX block 处理。
++ *
++ * 注意：真正进入 DP Alt Mode 需要 pmic_glink_altmode 通知（依赖 ADSP），
++ * 且 SS 链路上还有一颗 Parade PS5169 redriver（主线无驱动），
++ * 因此仅靠本段 DTS 不足以点亮外接屏。
++ */
++&mdss_dp0 {
+ 	status = "okay";
 -	firmware-name = "qcom/sm8475/yudi/adsp.mbn";
--};
+ };
+ 
+-&remoteproc_cdsp {
+-	status = "okay";
+-	firmware-name = "qcom/sm8475/yudi/cdsp.mbn";
++&mdss_dp0_out {
++	data-lanes = <0 1>;
+ };
+ 
+-&remoteproc_slpi {
 +/*
 + * WCN6855 Wi-Fi（PCIe RC0）
 + * 依据全部来自本机证据：
@@ -1170,46 +1309,30 @@ index eaea85802..fe97c73e5 100644
 + * 主线 ath11k + pwrseq-qcom-wcn 要求把上面 5 条外部轨拆成更多名字，
 + * 映射关系与主线 sm8450-hdk 的同名 rail 语义一一对应。
 + */
- 
--&remoteproc_cdsp {
++
 +&pcie0 {
 +	max-link-speed = <2>;
- 	status = "okay";
--	firmware-name = "qcom/sm8475/yudi/cdsp.mbn";
- };
- 
--&remoteproc_slpi {
-+&pcie0_phy {
-+	vdda-phy-supply = <&vreg_l5b_0p88>;
-+	vdda-pll-supply = <&vreg_l10c_1p2>;
  	status = "okay";
 -	firmware-name = "qcom/sm8475/yudi/slpi.mbn";
  };
  
 -&spi4 {
--	status = "okay";
++&pcie0_phy {
++	vdda-phy-supply = <&vreg_l5b_0p88>;
++	vdda-pll-supply = <&vreg_l10c_1p2>;
+ 	status = "okay";
 -	spi-max-frequency = <50000000>;
--
++};
+ 
 -	touchscreen@0 {
 -		compatible = "novatek,NVT-ts-spi";
 -		reg = <0>;
--
--		spi-max-frequency = <9600000>;
--
--		novatek,irq-gpio = <&tlmm 21 IRQ_TYPE_EDGE_RISING>;
--		//novatek,swrst-n8-addr = <0x03F0FE>;
--		novatek,swrst-n8-addr = <0x1fb43e>;
--
--		novatek,pen-support;
--		novatek,wgp-stylus;
--
--		panel = <&panel>;
 +&pcieport0 {
 +	wifi@0 {
 +		compatible = "pci17cb,1103";
 +		reg = <0x10000 0x0 0x0 0x0 0x0>;
  
--		firmware-name = "qcom/sm8475/yudi/novatek_nt36532_m80_fw_csot.bin";
+-		spi-max-frequency = <9600000>;
 +		/*
 +		 * 这些 supply 不参与实际供电（ath11k 不使用 regulator），
 +		 * 但 pwrseq-qcom-wcn 的 match 要求 vddaon-supply 的祖父节点是
@@ -1225,6 +1348,69 @@ index eaea85802..fe97c73e5 100644
 +		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
 +		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
 +		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
++	};
++};
+ 
+-		novatek,irq-gpio = <&tlmm 21 IRQ_TYPE_EDGE_RISING>;
+-		//novatek,swrst-n8-addr = <0x03F0FE>;
+-		novatek,swrst-n8-addr = <0x1fb43e>;
++/*
++ * USB-C 连接器 / DP Alt Mode。
++ *
++ * 厂商运行时 DT 有 /soc/qcom,pmic_glink（含 qcom,ucsi 与 qcom,altmode），
++ * 类型切换由 ADSP 上的充电 PD 完成，altmode 通知再驱动 fsa4480 与
++ * QMP combo PHY 的 orientation。这里按主线 pmic-glink 的写法接出连接器。
++ *
++ * 注意：ADSP remoteproc 目前认证失败（-22），pmic-glink 拿不到 PD 通道，
++ * 该连接器要等 ADSP 正常启动后才会真正生成 typec port。
++ */
++/ {
++	pmic-glink {
++		compatible = "qcom,sm8475-pmic-glink",
++			     "qcom,sm8450-pmic-glink",
++			     "qcom,pmic-glink";
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		connector@0 {
++			compatible = "usb-c-connector";
++			reg = <0>;
++			power-role = "dual";
++			data-role = "dual";
++
++			ports {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				port@0 {
++					reg = <0>;
++
++					pmic_glink_hs_in: endpoint {
++						remote-endpoint = <&usb_1_dwc3_hs>;
++					};
++				};
+ 
+-		novatek,pen-support;
+-		novatek,wgp-stylus;
++				port@1 {
++					reg = <1>;
++
++					pmic_glink_ss_in: endpoint {
++						remote-endpoint = <&usb_1_qmpphy_out>;
++					};
++				};
+ 
+-		panel = <&panel>;
++				port@2 {
++					reg = <2>;
+ 
+-		firmware-name = "qcom/sm8475/yudi/novatek_nt36532_m80_fw_csot.bin";
++					pmic_glink_sbu: endpoint {
++						remote-endpoint = <&fsa4480_sbu_mux>;
++					};
++				};
++			};
++		};
  	};
  };
  
@@ -1264,6 +1450,7 @@ index eaea85802..fe97c73e5 100644
  
 -&uart7 {
 -	status = "okay";
+-};
 +	xo_clk_state: xo-clk-state {
 +		pins = "gpio204";
 +		function = "gpio";
@@ -1271,16 +1458,25 @@ index eaea85802..fe97c73e5 100644
 +		output-low;
 +		bias-disable;
 +	};
- };
  
 -&uart20 {
 -	status = "okay";
--
++	/*
++	 * QMP combo PHY 的 port-select 输入（USB3/DP 复用时的 lane 方向）。
++	 * 取自厂商运行时 DT pinctrl@f000000/usb_phy_ps/usb3phy_portselect_default：
++	 * gpio91、function "usb_phy"、drive-strength 2、bias-pull-down。
++	 * 与 liuqin 相同，但引脚号来自 yudi 自己的 DT。
++	 */
++	usb3_phy_portselect_default: usb3-phy-portselect-state {
++		pins = "gpio91";
++		function = "usb_phy";
++		drive-strength = <2>;
++		bias-pull-down;
++	};
+ 
 -	bluetooth {
 -		compatible = "qcom,wcn6855-bt";
-+/ {
-+	wcn6855-pmu {
-+		compatible = "qcom,wcn6855-pmu";
++};
  
 -		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
 -		vddaon-supply = <&vreg_pmu_aon_0p8>;
@@ -1290,13 +1486,18 @@ index eaea85802..fe97c73e5 100644
 -		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
 -		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
 -		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
-+		pinctrl-0 = <&wlan_en_state>, <&bt_en_state>,
-+			    <&sw_ctrl_state>, <&xo_clk_state>;
-+		pinctrl-names = "default";
++/ {
++	wcn6855-pmu {
++		compatible = "qcom,wcn6855-pmu";
  
 -		max-speed = <3200000>;
 -	};
 -};
++		pinctrl-0 = <&wlan_en_state>, <&bt_en_state>,
++			    <&sw_ctrl_state>, <&xo_clk_state>;
++		pinctrl-names = "default";
+ 
+-&ufs_mem_hc {
 +		wlan-enable-gpios = <&tlmm 80 GPIO_ACTIVE_HIGH>;
 +		bt-enable-gpios = <&tlmm 81 GPIO_ACTIVE_HIGH>;
 +		swctrl-gpios = <&tlmm 82 GPIO_ACTIVE_HIGH>;
@@ -1311,49 +1512,273 @@ index eaea85802..fe97c73e5 100644
 +		vddrfa1p9-supply = <&vreg_s1c_1p9>;	/* rfa1 */
 +		vddpcie1p3-supply = <&vreg_s12b_1p35>;	/* rfa2 */
 +		vddpcie1p9-supply = <&vreg_s1c_1p9>;	/* rfa1 */
- 
--&ufs_mem_hc {
--	status = "okay";
++
 +		regulators {
 +			vreg_pmu_rfa_cmn_0p8: ldo0 {
 +				regulator-name = "vreg_pmu_rfa_cmn_0p8";
 +			};
- 
--	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
++
 +			vreg_pmu_aon_0p8: ldo1 {
 +				regulator-name = "vreg_pmu_aon_0p8";
 +			};
++
++			vreg_pmu_wlcx_0p8: ldo2 {
++				regulator-name = "vreg_pmu_wlcx_0p8";
++			};
++
++			vreg_pmu_wlmx_0p8: ldo3 {
++				regulator-name = "vreg_pmu_wlmx_0p8";
++			};
++
++			vreg_pmu_btcmx_0p8: ldo4 {
++				regulator-name = "vreg_pmu_btcmx_0p8";
++			};
++
++			vreg_pmu_pcie_1p8: ldo5 {
++				regulator-name = "vreg_pmu_pcie_1p8";
++			};
++
++			vreg_pmu_pcie_0p9: ldo6 {
++				regulator-name = "vreg_pmu_pcie_0p9";
++			};
++
++			vreg_pmu_rfa_0p8: ldo7 {
++				regulator-name = "vreg_pmu_rfa_0p8";
++			};
++
++			vreg_pmu_rfa_1p2: ldo8 {
++				regulator-name = "vreg_pmu_rfa_1p2";
++			};
++
++			vreg_pmu_rfa_1p7: ldo9 {
++				regulator-name = "vreg_pmu_rfa_1p7";
++			};
++		};
++	};
++};
++
++/*
++ * 音频探测阶段：只使能 I2C15/I2C17 两条扬声器功放总线，用于读取
++ * CS35L43 的 DEVID/CHIP_ID，为驱动适配收集证据。DSP/TDM 暂不接入。
++ * 引脚沿用 sm8450.dtsi 的 qup15(gpio56/57)、qup17(gpio64/65)。
++ */
++&gpi_dma2 {
+ 	status = "okay";
++};
+ 
+-	reset-gpios = <&tlmm 210 GPIO_ACTIVE_LOW>;
++&qupv3_id_2 {
++	status = "okay";
++};
  
 -	vcc-supply = <&pm8350_l7>;
 -	vcc-max-microamp = <1100000>;
 -	vccq-supply = <&pm8350_l9>;
 -	vccq-max-microamp = <1200000>;
--};
-+			vreg_pmu_wlcx_0p8: ldo2 {
-+				regulator-name = "vreg_pmu_wlcx_0p8";
-+			};
++&i2c15 {
++	status = "okay";
++	clock-frequency = <400000>;
++
++	/* 4× CS35L43：上方左右声道（原厂 DTBO i2c@880000） */
++	spk_tlh: speaker-amp@40 {
++		compatible = "cirrus,cs35l43";
++		reg = <0x40>;
++		#sound-dai-cells = <1>;
++		sound-name-prefix = "TLH";
++
++		VA-supply = <&cs35l43_va>;
++		VP-supply = <&cs35l43_vp>;
++
++		reset-gpios = <&tlmm 1 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <107 IRQ_TYPE_LEVEL_LOW>;
++
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++	};
++
++	spk_tll: speaker-amp@41 {
++		compatible = "cirrus,cs35l43";
++		reg = <0x41>;
++		#sound-dai-cells = <1>;
++		sound-name-prefix = "TLL";
++
++		VA-supply = <&cs35l43_va>;
++		VP-supply = <&cs35l43_vp>;
++
++		reset-gpios = <&tlmm 3 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <63 IRQ_TYPE_LEVEL_LOW>;
++
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++	};
++
++	spk_trl: speaker-amp@42 {
++		compatible = "cirrus,cs35l43";
++		reg = <0x42>;
++		#sound-dai-cells = <1>;
++		sound-name-prefix = "TRL";
++
++		VA-supply = <&cs35l43_va>;
++		VP-supply = <&cs35l43_vp>;
++
++		reset-gpios = <&tlmm 103 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <109 IRQ_TYPE_LEVEL_LOW>;
++
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++	};
++
++	spk_trh: speaker-amp@43 {
++		compatible = "cirrus,cs35l43";
++		reg = <0x43>;
++		#sound-dai-cells = <1>;
++		sound-name-prefix = "TRH";
++
++		VA-supply = <&cs35l43_va>;
++		VP-supply = <&cs35l43_vp>;
++
++		reset-gpios = <&tlmm 106 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <104 IRQ_TYPE_LEVEL_LOW>;
++
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++	};
+ };
  
 -&ufs_mem_phy {
--	status = "okay";
-+			vreg_pmu_wlmx_0p8: ldo3 {
-+				regulator-name = "vreg_pmu_wlmx_0p8";
-+			};
++&i2c17 {
+ 	status = "okay";
++	clock-frequency = <400000>;
++
++	/* 4× CS35L43：下方左右声道（原厂 DTBO i2c@888000） */
++	spk_blh: speaker-amp@40 {
++		compatible = "cirrus,cs35l43";
++		reg = <0x40>;
++		#sound-dai-cells = <1>;
++		sound-name-prefix = "BLH";
++
++		VA-supply = <&cs35l43_va>;
++		VP-supply = <&cs35l43_vp>;
++
++		reset-gpios = <&tlmm 87 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <88 IRQ_TYPE_LEVEL_LOW>;
++
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++	};
++
++	spk_bll: speaker-amp@41 {
++		compatible = "cirrus,cs35l43";
++		reg = <0x41>;
++		#sound-dai-cells = <1>;
++		sound-name-prefix = "BLL";
++
++		VA-supply = <&cs35l43_va>;
++		VP-supply = <&cs35l43_vp>;
++
++		reset-gpios = <&tlmm 108 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <89 IRQ_TYPE_LEVEL_LOW>;
++
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++	};
++
++	spk_brl: speaker-amp@42 {
++		compatible = "cirrus,cs35l43";
++		reg = <0x42>;
++		#sound-dai-cells = <1>;
++		sound-name-prefix = "BRL";
++
++		VA-supply = <&cs35l43_va>;
++		VP-supply = <&cs35l43_vp>;
++
++		reset-gpios = <&tlmm 92 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <90 IRQ_TYPE_LEVEL_LOW>;
  
 -	vdda-phy-supply = <&pm8350_l5>;
 -	vdda-pll-supply = <&pm8350c_l10>;
--};
-+			vreg_pmu_btcmx_0p8: ldo4 {
-+				regulator-name = "vreg_pmu_btcmx_0p8";
-+			};
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++	};
++
++	spk_brh: speaker-amp@43 {
++		compatible = "cirrus,cs35l43";
++		reg = <0x43>;
++		#sound-dai-cells = <1>;
++		sound-name-prefix = "BRH";
++
++		VA-supply = <&cs35l43_va>;
++		VP-supply = <&cs35l43_vp>;
++
++		reset-gpios = <&tlmm 128 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <129 IRQ_TYPE_LEVEL_LOW>;
++
++		cirrus,boost-peak-milliamp = <4000>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <15>;
++		cirrus,asp-sdout-hiz = <3>;
++		cirrus,gpio2-src-select = <4>;
++	};
+ };
  
 -&usb_1 {
 -	/* USB 2.0 only */
 -	qcom,select-utmi-as-pipe-clk;
--	status = "okay";
--};
-+			vreg_pmu_pcie_1p8: ldo5 {
-+				regulator-name = "vreg_pmu_pcie_1p8";
-+			};
++/*
++ * ============================================================
++ * 完整音频框架：WCD938x codec + LPASS macro + 8×CS35L43 TDM speaker
++ * ============================================================
++ *
++ * 硬件结构：
++ *   - 8× CS35L43 功放（i2c15 + i2c17 各 4 颗）
++ *   - WCD938x codec（SoundWire，负责麦克风）
++ *   - Tertiary TDM 总线连接 AP → 8 颗 CS35L43
++ *
++ * DTS 依赖链：
++ *   remoteproc_adsp (ADSP AudioReach firmware)
++ *     → q6apm / q6prm (AudioReach APM/PRM services on GPR)
++ *       → lpass macro (wsamacro/rxmacro/txmacro/vamacro)
++ *         → SoundWire (swr0/swr1/swr2) → WCD938x
++ *         → TDM (mi2s2 gpio121-124) → CS35L43
++ *
++ * Machine driver 特殊处理：sc8280xp.c 对 qcom,sm8450-sndcard +
++ * TERTIARY_TDM_RX_0 强制 8 通道（yudi 8×CS35L43）、S24_LE、DSP_A 格式，
++ * 并给每个 codec 设置 CS35L41_CLKID_SCLK。
++ */
++
++&remoteproc_adsp {
++	firmware-name = "qcom/sm8475/adsp.mdt";
+ 	status = "okay";
+ };
  
 -&usb_1_dwc3 {
 -	dr_mode = "peripheral";
@@ -1361,2741 +1786,1716 @@ index eaea85802..fe97c73e5 100644
 -	/* Remove USB3 phy */
 -	phys = <&usb_1_hsphy>;
 -	phy-names = "usb2-phy";
--};
-+			vreg_pmu_pcie_0p9: ldo6 {
-+				regulator-name = "vreg_pmu_pcie_0p9";
-+			};
++/* LPASS macro: vamacro 提供 fsgen，rxmacro 提供 WCD MCLK，txmacro 捕获 mic */
++&vamacro {
++	status = "okay";
+ };
  
 -&usb_1_hsphy {
 -	vdd-supply = <&pm8350_l5>;
 -	vdda12-supply = <&pm8350c_l10>;
-+			vreg_pmu_rfa_0p8: ldo7 {
-+				regulator-name = "vreg_pmu_rfa_0p8";
-+			};
++&lpass_tlmm {
++	status = "okay";
++};
  
 -	phys = <&nxp_eusb2_repeater>;
-+			vreg_pmu_rfa_1p2: ldo8 {
-+				regulator-name = "vreg_pmu_rfa_1p2";
-+			};
++&rxmacro {
++	status = "okay";
++};
++
++&txmacro {
++	status = "okay";
++};
++
++/* 不使用 WSA SoundWire 功放（yudi 用 CS35L43 TDM 方案） */
++&wsamacro {
++	status = "disabled";
++};
++
++&wsa2macro {
++	status = "disabled";
++};
++
++/* SoundWire: swr1 挂 WCD938x RX，swr2 挂 WCD938x TX */
++&swr1 {
++	status = "okay";
++
++	wcd_rx: wcd9380-rx@0,4 {
++		compatible = "sdw20217010d00";
++		reg = <0 4>;
++		qcom,rx-port-mapping = <1 2 3 4 5>;
++	};
++};
++
++&swr2 {
++	status = "okay";
++
++	wcd_tx: wcd9380-tx@0,3 {
++		compatible = "sdw20217010d00";
++		reg = <0 3>;
++		qcom,tx-port-mapping = <1 1 2 3>;
++	};
++};
++
++/* WCD938x codec（麦克风） */
++/ {
++	wcd938x: audio-codec {
++		compatible = "qcom,wcd9380-codec";
  
--	status = "okay";
-+			vreg_pmu_rfa_1p7: ldo9 {
-+				regulator-name = "vreg_pmu_rfa_1p7";
-+			};
++		/*
++		 * WCD938x 复位脚：厂商 device-tree pinctrl@f000000 下
++		 * wcd938x_reset_active/sleep 的 pins 均为 gpio43，
++		 * 与 liuqin 一致，ACTIVE_LOW。
++		 */
++		reset-gpios = <&tlmm 43 GPIO_ACTIVE_LOW>;
++
++		vdd-buck-supply = <&vreg_s10b_1p8>;
++		vdd-rxtx-supply = <&vreg_s10b_1p8>;
++		vdd-io-supply = <&vreg_s10b_1p8>;
++		/* vdd-mic-bias 来自 pm8350c bob regulator */
++		vdd-mic-bias-supply = <&pm8350c_bob>;
++
++		qcom,micbias1-microvolt = <2750000>;
++		qcom,micbias2-microvolt = <2750000>;
++		qcom,micbias3-microvolt = <2750000>;
++		qcom,micbias4-microvolt = <2750000>;
++
++		qcom,rx-device = <&wcd_rx>;
++		qcom,tx-device = <&wcd_tx>;
++
++		#sound-dai-cells = <1>;
++	};
++};
++
++/* Sound card：8×CS35L43 TDM speaker + WCD938x mic */
++&sound {
++	compatible = "qcom,sm8450-sndcard";
++	model = "Xiaomi-Pad-6-Max";
++
++	audio-routing =
++		"AMIC1", "MIC BIAS1",
++		"TX SWR_INPUT0", "ADC1_OUTPUT";
++
++	/*
++	 * Tertiary TDM to 8×CS35L43：
++	 * mi2s2 总线 gpio121(SCK)/123(WS)/122(DATA0)/124(DATA1)。
++	 * 沿用厂商 resource manager 的 speaker 配置：48 kHz、4 通道、
++	 * S24_LE（32-bit 容器）、slot mask 0xf；8 颗功放共享这 4 个通道，
++	 * 各功放通过自身 ASPRX slot 选择通道。AudioReach TDM 后端与
++	 * topology（channels/min/max 4、token264 0xf、token265 4、
++	 * token266 32）都要求 exactly 4 channel / 4 slot。
++	 */
++	pinctrl-names = "default", "sleep";
++	pinctrl-0 = <&tert_tdm_clk_active>, <&tert_tdm_ws_active>,
++		    <&tert_tdm_din_active>, <&tert_tdm_dout_active>;
++	pinctrl-1 = <&tert_tdm_clk_sleep>, <&tert_tdm_ws_sleep>,
++		    <&tert_tdm_din_sleep>, <&tert_tdm_dout_sleep>;
++
++	speaker-playback-dai-link {
++		link-name = "Primary Spkr Playback";
++
++		cpu {
++			sound-dai = <&q6apmbedai TERTIARY_TDM_RX_0>;
++			dai-tdm-slot-num = <4>;
++			dai-tdm-slot-width = <32>;
++			dai-tdm-slot-rx-mask = <1 1 1 1>;
++		};
++
++		platform {
++			sound-dai = <&q6apm>;
++		};
++
++		codec {
++			sound-dai = <&spk_tlh 0>, <&spk_tll 0>,
++				    <&spk_trl 0>, <&spk_trh 0>,
++				    <&spk_blh 0>, <&spk_bll 0>,
++				    <&spk_brl 0>, <&spk_brh 0>;
 +		};
 +	};
++
++	mic-capture-dai-link {
++		link-name = "WCD Capture";
++
++		cpu {
++			sound-dai = <&q6apmbedai TX_CODEC_DMA_TX_3>;
++		};
++
++		platform {
++			sound-dai = <&q6apm>;
++		};
++
++		codec {
++			sound-dai = <&wcd938x 1>, <&swr2 0>, <&txmacro 0>;
++		};
++	};
++};
++
++/* CS35L43 reset/irq 和 TDM 的 pinctrl 配置 */
++&tlmm {
++	/*
++	 * CS35L43 reset 引脚：开漏高阻 + drive 16mA + output-high
++	 * 与 liuqin 的 cirrus_reset_* 状态一致（gpio1/3/92/87/...）
++	 */
++	cirrus_reset_tlh: cirrus-reset-tlh {
++		pins = "gpio1";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-high;
++	};
++
++	cirrus_reset_tll: cirrus-reset-tll {
++		pins = "gpio3";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-high;
++	};
++
++	cirrus_reset_trl: cirrus-reset-trl {
++		pins = "gpio103";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-high;
++	};
++
++	cirrus_reset_trh: cirrus-reset-trh {
++		pins = "gpio106";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-high;
++	};
++
++	cirrus_reset_blh: cirrus-reset-blh {
++		pins = "gpio87";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-high;
++	};
++
++	cirrus_reset_bll: cirrus-reset-bll {
++		pins = "gpio108";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-high;
++	};
++
++	cirrus_reset_brl: cirrus-reset-brl {
++		pins = "gpio92";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-high;
++	};
++
++	cirrus_reset_brh: cirrus-reset-brh {
++		pins = "gpio128";
++		function = "gpio";
++		drive-strength = <16>;
++		bias-disable;
++		output-high;
++	};
++
++	/*
++	 * CS35L43 IRQ 引脚：input + pull-up + drive 2mA
++	 * 与 liuqin 的 cirrus_irq_* 状态一致
++	 */
++	cirrus_irq_tlh: cirrus-irq-tlh {
++		pins = "gpio107";
++		function = "gpio";
++		drive-strength = <2>;
++		input-enable;
++		bias-pull-up;
++	};
++
++	cirrus_irq_tll: cirrus-irq-tll {
++		pins = "gpio63";
++		function = "gpio";
++		drive-strength = <2>;
++		input-enable;
++		bias-pull-up;
++	};
++
++	cirrus_irq_trl: cirrus-irq-trl {
++		pins = "gpio109";
++		function = "gpio";
++		drive-strength = <2>;
++		input-enable;
++		bias-pull-up;
++	};
++
++	cirrus_irq_trh: cirrus-irq-trh {
++		pins = "gpio104";
++		function = "gpio";
++		drive-strength = <2>;
++		input-enable;
++		bias-pull-up;
++	};
++
++	cirrus_irq_blh: cirrus-irq-blh {
++		pins = "gpio88";
++		function = "gpio";
++		drive-strength = <2>;
++		input-enable;
++		bias-pull-up;
++	};
++
++	cirrus_irq_bll: cirrus-irq-bll {
++		pins = "gpio89";
++		function = "gpio";
++		drive-strength = <2>;
++		input-enable;
++		bias-pull-up;
++	};
++
++	cirrus_irq_brl: cirrus-irq-brl {
++		pins = "gpio90";
++		function = "gpio";
++		drive-strength = <2>;
++		input-enable;
++		bias-pull-up;
++	};
++
++	cirrus_irq_brh: cirrus-irq-brh {
++		pins = "gpio129";
++		function = "gpio";
++		drive-strength = <2>;
++		input-enable;
++		bias-pull-up;
++	};
++
++	/*
++	 * Tertiary TDM (mi2s2) to 8×CS35L43：
++	 * liuqin 用 gpio121/122/123/124 (SCK/DATA0/WS/DATA1)
++	 * 同一 SM8475 SoC，TDM 引脚布局相同
++	 */
++	tert_tdm_clk_active: tert-tdm-clk-active {
++		pins = "gpio121";
++		function = "mi2s2_sck";
++		drive-strength = <8>;
++		bias-disable;
++		output-high;
++	};
++
++	tert_tdm_clk_sleep: tert-tdm-clk-sleep {
++		pins = "gpio121";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
++	tert_tdm_ws_active: tert-tdm-ws-active {
++		pins = "gpio123";
++		function = "mi2s2_ws";
++		drive-strength = <8>;
++		bias-disable;
++		output-high;
++	};
++
++	tert_tdm_ws_sleep: tert-tdm-ws-sleep {
++		pins = "gpio123";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
++	tert_tdm_din_active: tert-tdm-din-active {
++		pins = "gpio122";
++		function = "mi2s2_data0";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	tert_tdm_din_sleep: tert-tdm-din-sleep {
++		pins = "gpio122";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++
++	tert_tdm_dout_active: tert-tdm-dout-active {
++		pins = "gpio124";
++		function = "mi2s2_data1";
++		drive-strength = <8>;
++		bias-disable;
++	};
++
++	tert_tdm_dout_sleep: tert-tdm-dout-sleep {
++		pins = "gpio124";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		input-enable;
++	};
++};
++
++/*
++ * PS5169：USB-C DP/USB3 redriver，yudi 运行时 DT i2c@a84000/ps5169@28。
++ * enable GPIO = GPIO58（vendor 属性 mi,ps5169-enable=<&tlmm 58 0>）。
++ * orientation GPIO91 已被 QMP phy 的 port-select 占用，方向改由 pmic-glink
++ * 的 typec_switch 下发，故此处不声明 orientation-gpios。
++ * 第一版仅验证 i2c + enable GPIO + 驱动 probe；DP 模式链路挂接后续再做。
++ */
++&i2c9 {
++	status = "okay";
++
++	ps5169@28 {
++		compatible = "mi,ps5169";
++		reg = <0x28>;
++		enable-gpios = <&tlmm 58 GPIO_ACTIVE_HIGH>;
++	};
++};
++
++/* PMIC 电源键：pmk8350 PON pwrkey 默认 disabled。启用后注册 Power Button，
++ * 驱动自带 device_init_wakeup + enable_irq_wake，可作为唤醒源，
++ * 解决熄屏/待机后按电源键无法唤醒的问题。 */
++&pon_pwrkey {
++	status = "okay";
++};
++
++/*
++ * 磁吸保护套（霍尔）：vendor xiaomi_hall/lid_hall，GPIO10(ACTIVE_LOW)，
++ * linux,input-type=EV_SW、linux,code=SW_LID。用 gpio-keys 暴露为 lid switch，
++ * systemd-logind 合盖 suspend、开盖唤醒。table_hall(GPIO23) 暂不处理。
++ */
++/ {
++	aliases {
++		/* geni_serial 需要 hsuartN 别名分配 line，否则 probe 报 Invalid line -ENODEV */
++		hsuart0 = &uart20;
++	};
++
++	gpio-keys {
++		compatible = "gpio-keys";
++		pinctrl-0 = <&lid_hall_default>;
++		pinctrl-names = "default";
++
++		lid-switch {
++			label = "lid";
++			gpios = <&tlmm 10 GPIO_ACTIVE_LOW>;
++			linux,input-type = <EV_SW>;
++			linux,code = <SW_LID>;
++			wakeup-source;
++		};
++	};
++};
++
++&tlmm {
++	lid_hall_default: lid-hall-default {
++		pins = "gpio10";
++		function = "gpio";
++		bias-pull-up;
++		input-enable;
++	};
++};
++
++/*
++ * 蓝牙：WCN6855/QCA6490，HCI 走 uart20（serial@894000，QUP2 SE6，pin 76-79）。
++ * 供电复用 yudi 已定义的 vreg_pmu_*（与 liuqin 参考实现一致）。
++ */
++&uart20 {
++	status = "okay";
++
++	bluetooth {
++		compatible = "qcom,wcn6855-bt";
++
++		/*
++		 * yudi 真实 BT MAC（Android AdapterProperties: F4:1A:9C:8B:13:12）。
++		 * hpnv21g.bin 里的默认地址 00:00:00:00:5A:AD 与控制器当前地址相同，
++		 * btqca 会置 HCI_QUIRK_USE_BDADDR_PROPERTY，要求 DTS 提供
++		 * local-bd-address，否则 hci0 停留在 unconfigured/RAW。
++		 * 字节序为小端（BD_ADDR 反转）。
++		 */
++		local-bd-address = [ 12 13 8b 9c 1a f4 ];
++
++		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
++		vddaon-supply = <&vreg_pmu_aon_0p8>;
++		vddwlcx-supply = <&vreg_pmu_wlcx_0p8>;
++		vddwlmx-supply = <&vreg_pmu_wlmx_0p8>;
++		vddbtcmx-supply = <&vreg_pmu_btcmx_0p8>;
++		vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
++		vddrfa1p2-supply = <&vreg_pmu_rfa_1p2>;
++		vddrfa1p8-supply = <&vreg_pmu_rfa_1p7>;
++
++		max-speed = <3200000>;
++	};
++};
++
++/* i2c9 属于 QUP1(qupv3_id_1)，其默认 disabled，需一并打开；DMA 用 gpi_dma1 */
++&gpi_dma1 {
++	status = "okay";
++};
++
++&qupv3_id_1 {
+ 	status = "okay";
  };
-diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
-index f1a0bd8e6..38839c97f 100644
---- a/drivers/gpu/drm/panel/Kconfig
-+++ b/drivers/gpu/drm/panel/Kconfig
-@@ -1165,6 +1165,17 @@ config DRM_PANEL_XIAOMI_42_02_0A
- 		Say Y or M here if you want to enable support for the Xiaomi FHD
- 		(2400x1080@120Hz) cmd mode panel.
+diff --git a/drivers/usb/typec/mux/Kconfig b/drivers/usb/typec/mux/Kconfig
+index 6dd8f961b..302f6c4f5 100644
+--- a/drivers/usb/typec/mux/Kconfig
++++ b/drivers/usb/typec/mux/Kconfig
+@@ -56,6 +56,14 @@ config TYPEC_MUX_NB7VPQ904M
+ 	  Say Y or M if your system has a On Semiconductor NB7VPQ904M Type-C
+ 	  redriver chip found on some devices with a Type-C port.
  
-+config DRM_PANEL_XIAOMI_M80
-+	tristate "Xiaomi M80 42 02 0A (Pad 6 Max 14) panel driver"
-+	depends on OF
-+	depends on DRM_MIPI_DSI
-+	depends on BACKLIGHT_CLASS_DEVICE
-+	select VIDEOMODE_HELPERS
++config TYPEC_MUX_PS5169
++	tristate "Parade PS5169 Type-C redriver driver"
++	depends on I2C
++	select REGMAP_I2C
 +	help
-+		Say Y or M here if you want to enable support for the Xiaomi
-+		M80 42 02 0A dual-DSI DSC video mode panel found in the
-+		Xiaomi Pad 6 Max 14 (codename yudi, SM8475).
-+
- config DRM_PANEL_XINPENG_XPP055C272
- 	tristate "Xinpeng XPP055C272 panel driver"
- 	depends on OF
-diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
-index e3db9b85b..02cedf752 100644
---- a/drivers/gpu/drm/panel/Makefile
-+++ b/drivers/gpu/drm/panel/Makefile
-@@ -117,4 +117,5 @@ obj-$(CONFIG_DRM_PANEL_VISIONOX_VTDR6130) += panel-visionox-vtdr6130.o
- obj-$(CONFIG_DRM_PANEL_VISIONOX_R66451) += panel-visionox-r66451.o
- obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
- obj-$(CONFIG_DRM_PANEL_XIAOMI_42_02_0A) += panel-l3-42-02-0a-dsc.o
-+obj-$(CONFIG_DRM_PANEL_XIAOMI_M80) += panel-xiaomi-m80.o
- obj-$(CONFIG_DRM_PANEL_XINPENG_XPP055C272) += panel-xinpeng-xpp055c272.o
-diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36532.c b/drivers/gpu/drm/panel/panel-novatek-nt36532.c
-index 270f291d5..91ee89e01 100644
---- a/drivers/gpu/drm/panel/panel-novatek-nt36532.c
-+++ b/drivers/gpu/drm/panel/panel-novatek-nt36532.c
-@@ -41,6 +41,7 @@ struct panel_desc {
- 
- 	const struct mipi_dsi_device_info dsi_info;
- 	int (*init_sequence)(struct nt36532 *ctx);
-+	int (*off_sequence)(struct nt36532 *ctx);
- 	void (*reset_sequence)(struct nt36532 *ctx);
- 	struct drm_dsc_config dsc;
- };
-@@ -311,9 +312,12 @@ static int yudi_init_sequence(struct nt36532 *ctx)
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x15, 0xd0);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x16, 0x16);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x29, 0x0a);
--	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_PARTIAL_ROWS, 0xff);
--	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_PARTIAL_COLUMNS,
--				     0xfe);
-+	/*
-+	 * Vendor page 0x23 registers 0x30/0x31, not the DCS partial-row/column
-+	 * opcodes 0x12/0x13 they coincidentally resemble (dtbo-40 on-command).
-+	 */
-+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x30, 0xff);
-+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x31, 0xfe);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x32, 0xfd);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x33, 0xfb);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x34, 0xf8);
-@@ -341,7 +345,8 @@ static int yudi_init_sequence(struct nt36532 *ctx)
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x4e, 0xb1);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x4f, 0x95);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x50, 0x79);
--	mipi_dsi_dcs_set_display_brightness_multi(&dsi_ctx, 0x005c);
-+	/* Vendor sends 0x51 with a single byte (5c), not the 2-byte DCS form. */
-+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0x5c);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x52, 0x58);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
- 				     0x58);
-@@ -378,7 +383,8 @@ static int yudi_init_sequence(struct nt36532 *ctx)
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfb, 0x01);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x0e, 0x35, 0x40);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
--	mipi_dsi_dcs_set_display_brightness_multi(&dsi_ctx, 0xff0f);
-+	/* Vendor payload is 51 0f ff (0x0fff), byte order reversed vs the helper. */
-+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0x0f, 0xff);
- 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY,
- 				     0x24);
- 	mipi_dsi_dcs_set_tear_on_multi(&dsi_ctx, MIPI_DSI_DCS_TEAR_MODE_VBLANK);
-@@ -416,6 +422,22 @@ static int yudi_init_sequence(struct nt36532 *ctx)
- 	return dsi_ctx.accum_err;
- }
- 
-+/*
-+ * Vendor off-command prefix (dtbo-40 qcom,mdss-dsi-off-command): the panel
-+ * must switch to page 0x27, write d1=0x20, then return to page 0x10 before
-+ * display off / sleep in. The plain nt36532_off() only sends 0x28 and 0x10.
-+ */
-+static int yudi_off_sequence(struct nt36532 *ctx)
-+{
-+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = nt36532_cmd_dsi(ctx) };
-+
-+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x27);
-+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xd1, 0x20);
-+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x10);
-+
-+	return dsi_ctx.accum_err;
-+}
-+
- static const struct drm_display_mode pipa_mode_120 = {
- 	.clock = (1800 + 200 + 4 + 92) * (2880 + 26 + 2 + 214) * 120 / 1000,
- 	.hdisplay = 1800,
-@@ -493,6 +515,7 @@ static const struct panel_desc yudi_desc = {
- 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST | MIPI_DSI_CLOCK_NON_CONTINUOUS | MIPI_DSI_MODE_LPM,
- 	.drm_mode = yudi_mode_120,
- 	.init_sequence = yudi_init_sequence,
-+	.off_sequence = yudi_off_sequence,
- 	.reset_sequence = yudi_reset
- };
- 
-@@ -502,6 +525,14 @@ static int nt36532_off(struct nt36532 *ctx)
- 	struct device *dev = &dsi->dev;
- 	int ret;
- 
-+	if (ctx->desc->off_sequence) {
-+		ret = ctx->desc->off_sequence(ctx);
-+		if (ret < 0) {
-+			dev_err(dev, "Failed to run off sequence: %d\n", ret);
-+			return ret;
-+		}
-+	}
-+
- 	ret = mipi_dsi_dcs_set_display_off(dsi);
- 	if (ret < 0) {
- 		dev_err(dev, "Failed to set display off: %d\n", ret);
-diff --git a/drivers/gpu/drm/panel/panel-xiaomi-m80.c b/drivers/gpu/drm/panel/panel-xiaomi-m80.c
-new file mode 100644
-index 000000000..e8d73c10f
---- /dev/null
-+++ b/drivers/gpu/drm/panel/panel-xiaomi-m80.c
-@@ -0,0 +1,626 @@
-+// SPDX-License-Identifier: GPL-2.0-only
-+/*
-+ * Xiaomi Pad 6 Max 14 (codename: yudi) M80 42 02 0A panel driver
-+ *
-+ * Panel: "xiaomi m80 42 02 0a video mode dual dsi dphy panel"
-+ * SoC:   Qualcomm SM8475
-+ *
-+ * 所有初始化序列与时序均逐字节取自厂商 DTBO：
-+ *   yudi-hardware/dtb/dtbo/dtbo-40-id0-rev0.dts
-+ *   节点 qcom,mdss_dsi_m80_42_02_0a_dsc_video (第 15806 行起)
-+ * 驱动中的注释会标注对应的 DT 属性名与行号。
-+ */
-+
-+#include <linux/backlight.h>
-+#include <linux/delay.h>
-+#include <linux/gpio/consumer.h>
-+#include <linux/mod_devicetable.h>
-+#include <linux/module.h>
-+#include <linux/of.h>
-+#include <linux/of_graph.h>
-+#include <linux/regulator/consumer.h>
-+
-+#include <drm/display/drm_dsc.h>
-+#include <drm/display/drm_dsc_helper.h>
-+#include <drm/drm_mipi_dsi.h>
-+#include <drm/drm_modes.h>
-+#include <drm/drm_panel.h>
-+#include <video/mipi_display.h>
-+
-+/* 由 novatek-nt36532-spi 导出；面板与触摸共用 TDDI die，prepare 后需重下发固件 */
-+extern void nvt_touch_force_reinit(void);
-+
-+#define M80_NUM_DSI		2
-+#define M80_LINK_WIDTH		1440	/* qcom,mdss-dsi-panel-width = <0x5a0> */
-+#define M80_LINK_HEIGHT		1800	/* qcom,mdss-dsi-panel-height = <0x708> */
-+#define M80_WIDTH		(M80_LINK_WIDTH * 2)	/* 双 DSI 合并 2880 */
-+#define M80_HEIGHT		M80_LINK_HEIGHT
-+
-+/*
-+ * qcom,panel-supply-entries = <&dsi_panel_pwr_supply_M80>（第 15817 行），
-+ * 供应商定义见第 15995-16060 行，顺序为 dvddldo/iovdd/dvddbuck/vsp/vsn。
-+ */
-+static const struct regulator_bulk_data m80_supplies[] = {
-+	{ .supply = "dvddldo" },
-+	{ .supply = "dvddbuck" },
-+	/*
-+	 * vsp/vsn 在 yudi 上由 ktz8866 的 LCD bias 产生（厂商 DTBO 中这两路
-+	 * phandle 未解析，且 tlmm 53/66 实际是 ktz8866 的 enn/enp），因此按
-+	 * 可选电源处理，不在 DTS 中声明。
-+	 */
-+};
-+
-+struct m80_panel {
-+	struct drm_panel panel;
-+	struct mipi_dsi_device *dsi[M80_NUM_DSI];
-+	struct drm_dsc_config dsc;
-+	struct regulator_bulk_data *supplies;
-+	/*
-+	 * TODO(待确认): 厂商运行态 DT 的 dsi_panel_pwr_supply_M80 entry@1 为
-+	 * iovdd，1.8V，但其 regulator phandle 在 DTBO 中是 0xffffffff
-+	 * （未解析），无法确定主线对应电源轨，因此先按可选处理。
-+	 */
-+	struct regulator *iovdd;
-+	struct gpio_desc *reset_gpio;
-+};
-+
-+static inline struct m80_panel *to_m80_panel(struct drm_panel *panel)
-+{
-+	return container_of(panel, struct m80_panel, panel);
-+}
-+
-+/*
-+ * qcom,mdss-dsi-on-command（第 15922 行），逐字节原样转写，共 1023 字节。
-+ * 格式为 Qualcomm DSI 包：{ type, last, vc, ack, wait, len, payload... }，
-+ * 其中 type 0x39=长包、0x15=短包 1 参数、0x05=短包无参数，
-+ * wait 为发送后需要等待的毫秒数（如末尾 0x64=100ms 后的 0x11 退出睡眠）。
-+ */
-+static const u8 m80_on_cmd[] = {
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0xff, 0x27, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0xfb, 0x01, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0xd0, 0x31, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0xd1, 0x20,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0xd2, 0x38, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0xde, 0x43, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0xdf, 0x02, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0xff, 0x23,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0xfb, 0x01, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x00, 0x80, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x01, 0x84, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x05, 0x2d,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x06, 0x00, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x11, 0x03, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x12, 0x2a, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x15, 0xd0,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x16, 0x16, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x29, 0x0a, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x30, 0xff, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x31, 0xfe,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x32, 0xfd, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x33, 0xfb, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x34, 0xf8, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x35, 0xf5,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x36, 0xf3, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x37, 0xf2, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x38, 0xf2, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x39, 0xf2,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x3a, 0xef, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x3b, 0xec, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x3d, 0xe9, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x3f, 0xe5,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x40, 0xe5, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x41, 0xe5, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x2a, 0x13, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x45, 0xff,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x46, 0xf4, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x47, 0xe7, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x48, 0xda, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x49, 0xcd,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x4a, 0xc0, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x4b, 0xb3, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x4c, 0xb1, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x4d, 0xb1,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x4e, 0xb1, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x4f, 0x95, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x50, 0x79, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x51, 0x5c,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x52, 0x58, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x53, 0x58, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x54, 0x58, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x2b, 0x0e,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x58, 0xff, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x59, 0xfb, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x5a, 0xf7, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x5b, 0xf3,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x5c, 0xef, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x5d, 0xe3, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x5e, 0xd8, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x5f, 0xd6,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x60, 0xd6, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x61, 0xd6, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x62, 0xc8, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x63, 0xb7,
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0x64, 0xaa, 0x39, 0x00, 0x00,
-+	0x40, 0x00, 0x00, 0x02, 0x65, 0xa8, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x66, 0xa8, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x67, 0xa8,
-+	0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x2a, 0x39, 0x00, 0x00,
-+	0x00, 0x00, 0x00, 0x02, 0xfb, 0x01, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00,
-+	0x03, 0xbc, 0x77, 0x07, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff,
-+	0x26, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xfb, 0x01, 0x39, 0x00,
-+	0x00, 0x00, 0x00, 0x00, 0x02, 0x04, 0x6e, 0x39, 0x00, 0x00, 0x00, 0x00,
-+	0x00, 0x02, 0x8b, 0x37, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff,
-+	0x22, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xfb, 0x01, 0x39, 0x00,
-+	0x00, 0x00, 0x00, 0x00, 0x02, 0x9f, 0x52, 0x39, 0x00, 0x00, 0x00, 0x00,
-+	0x00, 0x02, 0xff, 0x27, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xfb,
-+	0x01, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x0e, 0x35, 0x40, 0x39,
-+	0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x10, 0x39, 0x00, 0x00, 0x40,
-+	0x00, 0x00, 0x03, 0x51, 0x0f, 0xff, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0x53, 0x24, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x35, 0x00,
-+	0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x27, 0x39, 0x00, 0x00,
-+	0x00, 0x00, 0x00, 0x02, 0xfb, 0x01, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00,
-+	0x02, 0x13, 0x00, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x14, 0x33,
-+	0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x20, 0x39, 0x00, 0x00,
-+	0x00, 0x00, 0x00, 0x02, 0xfb, 0x01, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00,
-+	0x02, 0xf2, 0x00, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xf3, 0x00,
-+	0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xf4, 0x00, 0x39, 0x00, 0x00,
-+	0x00, 0x00, 0x00, 0x02, 0xf5, 0x00, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00,
-+	0x02, 0xf6, 0x00, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xf9, 0x00,
-+	0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x17, 0x11, 0x39, 0x00, 0x00,
-+	0x00, 0x00, 0x00, 0x02, 0xff, 0xe0, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00,
-+	0x02, 0xfb, 0x01, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x46, 0x07,
-+	0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x20, 0x39, 0x00, 0x00,
-+	0x00, 0x00, 0x00, 0x02, 0xfb, 0x01, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00,
-+	0x02, 0x32, 0x52, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x10,
-+	0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xfb, 0x01, 0x39, 0x00, 0x00,
-+	0x00, 0x00, 0x00, 0x02, 0xb2, 0x91, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00,
-+	0x02, 0xb3, 0x40, 0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0x10,
-+	0x39, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xfb, 0x01, 0x39, 0x00, 0x00,
-+	0x00, 0x00, 0x00, 0x07, 0x3b, 0x03, 0x78, 0x1a, 0x0a, 0x0a, 0x00, 0x39,
-+	0x00, 0x00, 0x00, 0x64, 0x00, 0x01, 0x11, 0x39, 0x00, 0x00, 0x00, 0x00,
-+	0x00, 0x01, 0x29,
-+};
-+
-+/*
-+ * qcom,mdss-dsi-off-command（第 15921 行），逐字节原样转写，共 45 字节。
-+ */
-+static const u8 m80_off_cmd[] = {
-+	0x39, 0x00, 0x00, 0x40, 0x00, 0x00, 0x02, 0xff, 0x27, 0x39, 0x00, 0x00,
-+	0x00, 0x00, 0x00, 0x02, 0xd1, 0x20, 0x39, 0x00, 0x00, 0x40, 0x00, 0x00,
-+	0x02, 0xff, 0x10, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x28, 0x00,
-+	0x05, 0x00, 0x00, 0x00, 0x64, 0x00, 0x02, 0x10, 0x00,
-+};
-+
-+/*
-+ * 逐包回放 Qualcomm 格式的 DSI 初始化序列。
-+ * 不重新编码、不改写类型字节，仅按 {type,last,vc,ack,wait,len,payload}
-+ * 解析后交给对应类型的 mainline DSI 写接口。
-+ */
-+static void m80_write_seq(struct mipi_dsi_multi_context *dsi_ctx,
-+			  const u8 *seq, size_t len)
-+{
-+	size_t i = 0;
-+
-+	while (i + 7 <= len) {
-+		u8 dtype = seq[i];
-+		u8 wait = seq[i + 4];
-+		/* 头部为 {type,last,vc,ack,wait,len_hi,len_lo}，长度是大端 16 位 */
-+		u16 dlen = (seq[i + 5] << 8) | seq[i + 6];
-+		const u8 *payload = &seq[i + 7];
-+
-+		if (i + 7 + dlen > len) {
-+			dsi_ctx->accum_err = -EINVAL;
-+			return;
-+		}
-+
-+		switch (dtype) {
-+		case MIPI_DSI_DCS_SHORT_WRITE:
-+		case MIPI_DSI_DCS_SHORT_WRITE_PARAM:
-+		case MIPI_DSI_DCS_LONG_WRITE:
-+			/* 由 payload 长度自动选择主机短包/长包 */
-+			mipi_dsi_dcs_write_buffer_multi(dsi_ctx, payload, dlen);
-+			break;
-+		case MIPI_DSI_GENERIC_LONG_WRITE:
-+			/* 0x29：通用长包（本面板 DT 中未出现，保留支持） */
-+			mipi_dsi_generic_write_multi(dsi_ctx, payload, dlen);
-+			break;
-+		default:
-+			/* 遇到未知类型一律报错，避免静默丢命令 */
-+			dsi_ctx->accum_err = -EINVAL;
-+			return;
-+		}
-+
-+		if (wait)
-+			mipi_dsi_msleep(dsi_ctx, wait);
-+
-+		i += 7 + dlen;
-+	}
-+
-+	if (i != len)
-+		dsi_ctx->accum_err = -EINVAL;
-+}
-+
-+/*
-+ * qcom,mdss-dsi-reset-sequence = <0x01 0x01 0x00 0x03 0x01 0x0f>（第 15849 行），
-+ * 即：拉高 1ms -> 拉低 3ms -> 拉高 15ms。
-+ */
-+static void m80_reset(struct m80_panel *ctx)
-+{
-+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-+	msleep(1);
-+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-+	msleep(3);
-+	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
-+	msleep(15);
-+}
-+
-+/*
-+ * qcom,mdss-dsi-on-command-state = "dsi_lp_mode"（第 15918 行），
-+ * 因此发送初始化序列期间强制 LP 模式，结束后恢复视频传输模式。
-+ */
-+static int m80_on(struct m80_panel *ctx)
-+{
-+	int i, ret = 0;
-+
-+	for (i = 0; i < M80_NUM_DSI; i++) {
-+		struct mipi_dsi_multi_context dsi_ctx;
-+
-+		if (!ctx->dsi[i])
-+			continue;
-+
-+		ctx->dsi[i]->mode_flags |= MIPI_DSI_MODE_LPM;
-+		dsi_ctx.dsi = ctx->dsi[i];
-+		dsi_ctx.accum_err = 0;
-+
-+		m80_write_seq(&dsi_ctx, m80_on_cmd, ARRAY_SIZE(m80_on_cmd));
-+
-+		if (dsi_ctx.accum_err && !ret)
-+			ret = dsi_ctx.accum_err;
-+	}
-+
-+	/* 恢复高速视频模式 */
-+	for (i = 0; i < M80_NUM_DSI; i++) {
-+		if (ctx->dsi[i])
-+			ctx->dsi[i]->mode_flags &= ~MIPI_DSI_MODE_LPM;
-+	}
-+
-+	return ret;
-+}
-+
-+static int m80_off(struct m80_panel *ctx)
-+{
-+	int i, ret = 0;
-+
-+	for (i = 0; i < M80_NUM_DSI; i++) {
-+		struct mipi_dsi_multi_context dsi_ctx;
-+
-+		if (!ctx->dsi[i])
-+			continue;
-+
-+		ctx->dsi[i]->mode_flags |= MIPI_DSI_MODE_LPM;
-+		dsi_ctx.dsi = ctx->dsi[i];
-+		dsi_ctx.accum_err = 0;
-+
-+		m80_write_seq(&dsi_ctx, m80_off_cmd, ARRAY_SIZE(m80_off_cmd));
-+
-+		if (dsi_ctx.accum_err && !ret)
-+			ret = dsi_ctx.accum_err;
-+	}
-+
-+	return ret;
-+}
-+
-+/*
-+ * DSC 参数来自 timing@0（第 15906-15914 行）：
-+ *   bit-per-pixel=8, bit-per-component=8, slice-width=720, slice-height=20,
-+ *   slice-per-pkt=2, version=0x11(DSC 1.1), block-prediction-enable。
-+ * TODO: 双链路合并的 connector 为 2880x1800，这里按“每链路 1440 宽、2 个 slice”
-+ *       配置；主线上层是否要求合并后的 4 slice/2880 宽 PPS 尚未在硬件上验证。
-+ */
-+static void m80_setup_dsc(struct m80_panel *ctx)
-+{
-+	struct drm_dsc_config *dsc = &ctx->dsc;
-+
-+	dsc->dsc_version_major = 1;
-+	dsc->dsc_version_minor = 1;
-+	/*
-+	 * 厂商 timing@0：slice-width=0x2d0(720)、slice-height=0x14(20)、
-+	 * slice-per-pkt=0x02；主线无 slice_per_pkt 字段（见 L3 驱动的 TODO），
-+	 * 这里按每链路 1440 宽给出 2 个 slice。
-+	 */
-+	dsc->slice_width = 720;
-+	dsc->slice_height = 20;
-+	dsc->slice_count = M80_LINK_WIDTH / 720;
-+	dsc->bits_per_component = 8;
-+	dsc->bits_per_pixel = 8 << 4;	/* 4 位小数 */
-+	dsc->block_pred_enable = true;
-+	/* bpc=8 时 DSC 1.1 的行缓冲深度取 bpc+1 */
-+	dsc->line_buf_depth = 9;
-+	dsc->pic_width = M80_LINK_WIDTH;
-+	dsc->pic_height = M80_LINK_HEIGHT;
-+}
-+
-+static int m80_prepare(struct drm_panel *panel)
-+{
-+	struct m80_panel *ctx = to_m80_panel(panel);
-+	struct device *dev = &ctx->dsi[0]->dev;
-+	struct drm_dsc_picture_parameter_set pps;
-+	int i, ret;
-+
-+	ret = regulator_bulk_enable(ARRAY_SIZE(m80_supplies), ctx->supplies);
-+	if (ret) {
-+		dev_err(dev, "使能面板电源失败: %d\n", ret);
-+		return ret;
-+	}
-+
-+	if (ctx->iovdd) {
-+		ret = regulator_enable(ctx->iovdd);
-+		if (ret) {
-+			dev_err(dev, "使能 iovdd 失败: %d\n", ret);
-+			regulator_bulk_disable(ARRAY_SIZE(m80_supplies), ctx->supplies);
-+			return ret;
-+		}
-+	}
-+
-+	m80_reset(ctx);
-+
-+	ret = m80_on(ctx);
-+	if (ret < 0) {
-+		dev_err(dev, "面板初始化序列失败: %d\n", ret);
-+		goto err_disable;
-+	}
-+
-+	/* 发送 PPS 并打开 DSC（与 panel-l3-42-02-0a-dsc 的做法一致） */
-+	drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
-+	for (i = 0; i < M80_NUM_DSI; i++) {
-+		if (!ctx->dsi[i])
-+			continue;
-+
-+		ret = mipi_dsi_picture_parameter_set(ctx->dsi[i], &pps);
-+		if (ret < 0) {
-+			dev_err(dev, "DSI%d 发送 PPS 失败: %d\n", i, ret);
-+			goto err_disable;
-+		}
-+		ret = mipi_dsi_compression_mode(ctx->dsi[i], true);
-+		if (ret < 0) {
-+			dev_err(dev, "DSI%d 使能 DSC 失败: %d\n", i, ret);
-+			goto err_disable;
-+		}
-+	}
-+
-+	/*
-+	 * 触摸 NT36532 与面板共用 TDDI die：上面的复位序列会清掉触摸 MCU 的
-+	 * RAM 固件，因此 prepare 完成后让触摸驱动重新下发固件。触摸驱动可能
-+	 * 未加载或尚未 probe，用 symbol_get() 做软依赖。
-+	 */
-+	{
-+		void (*reinit)(void);
-+
-+		reinit = (void (*)(void))symbol_get(nvt_touch_force_reinit);
-+		if (reinit) {
-+			reinit();
-+			symbol_put(nvt_touch_force_reinit);
-+		}
-+	}
-+
-+	return 0;
-+
-+err_disable:
-+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-+	if (ctx->iovdd)
-+		regulator_disable(ctx->iovdd);
-+	regulator_bulk_disable(ARRAY_SIZE(m80_supplies), ctx->supplies);
-+	return ret;
-+}
-+
-+static int m80_unprepare(struct drm_panel *panel)
-+{
-+	struct m80_panel *ctx = to_m80_panel(panel);
-+
-+	m80_off(ctx);
-+
-+	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
-+	if (ctx->iovdd)
-+		regulator_disable(ctx->iovdd);
-+	regulator_bulk_disable(ARRAY_SIZE(m80_supplies), ctx->supplies);
-+
-+	return 0;
-+}
-+
-+static int m80_enable(struct drm_panel *panel)
-+{
-+	if (panel->backlight)
-+		backlight_enable(panel->backlight);
-+
-+	return 0;
-+}
-+
-+static int m80_disable(struct drm_panel *panel)
-+{
-+	if (panel->backlight)
-+		backlight_disable(panel->backlight);
-+
-+	return 0;
-+}
-+
-+/*
-+ * 双 DSI 面板：每链路 1440x1800，合并后 2880x1800。
-+ * 时序取自 timing@0（第 15928-15937 行）：
-+ *   hfp=65, hbp=38, hpw=10, vfp=26, vbp=118, vpw=2, fps=120。
-+ * 注意：DT 中的 h/v porch 是每链路值，这里按合并宽度 2880 计算 CRTC 时钟。
-+ *
-+ * 时钟语义（与 panel-l3-42-02-0a-dsc 一致）：
-+ *   主线 msm 的 mode.clock 是“未压缩整幅像素率”，DSI 侧由
-+ *   dsi_adjust_pclk_for_compression() 按 DSC 的 8/24 bpp 折算，bonded
-+ *   双链路再除以 2。
-+ *   厂商 qcom,mdss-dsi-panel-clockrate = 0x31874a70 (831,594,096 Hz) 是
-+ *   含 DSC 打包开销的链路时钟，不能直接作为 mode.clock（否则实际帧率
-+ *   会被抬高约 19%），因此这里按时序自行计算：
-+ *   (2880+65+38+10) * (1800+26+118+2) * 120 / 1000 = 698925 kHz。
-+ */
-+static const struct drm_display_mode m80_mode = {
-+	.clock = (M80_WIDTH + 65 + 38 + 10) * (M80_HEIGHT + 26 + 118 + 2) * 120 / 1000,
-+	.hdisplay = M80_WIDTH,
-+	.hsync_start = M80_WIDTH + 65,
-+	.hsync_end = M80_WIDTH + 65 + 10,
-+	.htotal = M80_WIDTH + 65 + 10 + 38,
-+	.vdisplay = M80_HEIGHT,
-+	.vsync_start = M80_HEIGHT + 26,
-+	.vsync_end = M80_HEIGHT + 26 + 2,
-+	.vtotal = M80_HEIGHT + 26 + 2 + 118,
-+	.width_mm = 301,	/* qcom,mdss-pan-physical-width-dimension = <0xbc7>，单位 0.1mm */
-+	.height_mm = 188,	/* qcom,mdss-pan-physical-height-dimension = <0x75c>，单位 0.1mm */
-+	.type = DRM_MODE_TYPE_DRIVER,
-+};
-+
-+static int m80_get_modes(struct drm_panel *panel,
-+			 struct drm_connector *connector)
-+{
-+	struct drm_display_mode *mode;
-+
-+	mode = drm_mode_duplicate(connector->dev, &m80_mode);
-+	if (!mode)
-+		return -ENOMEM;
-+
-+	mode->type |= DRM_MODE_TYPE_PREFERRED;
-+	drm_mode_set_name(mode);
-+	drm_mode_probed_add(connector, mode);
-+
-+	/* qcom,mdss-dsi-bpp = <0x18>（第 15863 行） */
-+	connector->display_info.bpc = 8;
-+	connector->display_info.width_mm = m80_mode.width_mm;
-+	connector->display_info.height_mm = m80_mode.height_mm;
-+
-+	return 1;
-+}
-+
-+static const struct drm_panel_funcs m80_panel_funcs = {
-+	.prepare = m80_prepare,
-+	.unprepare = m80_unprepare,
-+	.enable = m80_enable,
-+	.disable = m80_disable,
-+	.get_modes = m80_get_modes,
-+};
-+
-+static const struct mipi_dsi_device_info m80_dsi_info = {
-+	.type = "m80",
-+	.channel = 0,
-+	.node = NULL,
-+};
-+
-+static int m80_probe(struct mipi_dsi_device *dsi)
-+{
-+	struct device *dev = &dsi->dev;
-+	struct device_node *dsi1_node;
-+	struct mipi_dsi_host *dsi1_host;
-+	struct m80_panel *ctx;
-+	int i, ret;
-+
-+	ctx = devm_drm_panel_alloc(dev, struct m80_panel, panel,
-+				   &m80_panel_funcs, DRM_MODE_CONNECTOR_DSI);
-+	if (IS_ERR(ctx))
-+		return PTR_ERR(ctx);
-+
-+	dev_info(dev, "yudi-dbg: m80 probe 开始\n");
-+
-+	ret = devm_regulator_bulk_get_const(dev, ARRAY_SIZE(m80_supplies),
-+					    m80_supplies, &ctx->supplies);
-+	if (ret)
-+		return dev_err_probe(dev, ret, "获取面板电源失败\n");
-+
-+	ctx->iovdd = devm_regulator_get_optional(dev, "iovdd");
-+	if (IS_ERR(ctx->iovdd)) {
-+		if (PTR_ERR(ctx->iovdd) != -ENODEV)
-+			return dev_err_probe(dev, PTR_ERR(ctx->iovdd),
-+					     "获取 iovdd 失败\n");
-+		ctx->iovdd = NULL;
-+	}
-+
-+	/* qcom,platform-reset-gpio = <&tlmm 0x00 0x00>（第 15811 行） */
-+	ctx->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
-+	if (IS_ERR(ctx->reset_gpio))
-+		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
-+				     "获取 reset-gpios 失败\n");
-+
-+	dev_info(dev, "yudi-dbg: 电源与 reset gpio 获取成功\n");
-+
-+	ctx->dsi[0] = dsi;
-+	mipi_dsi_set_drvdata(dsi, ctx);
-+
-+	/*
-+	 * qcom,dsi-ctrl-num = <0x00 0x01>、qcom,dsi-phy-num = <0x00 0x01>
-+	 * （第 15809-15810 行）：双链路，dsi[0] 为主，dsi[1] 通过
-+	 * of_graph 端口 1 找到并注册（参考 panel-novatek-nt35950）。
-+	 */
-+	dev_info(dev, "yudi-dbg: 开始解析第二个 DSI 节点\n");
-+	dsi1_node = of_graph_get_remote_node(dev->of_node, 1, -1);
-+	dev_info(dev, "yudi-dbg: of_graph 完成 node=%s\n",
-+		 dsi1_node ? "ok" : "NULL");
-+	if (!dsi1_node)
-+		dsi1_node = of_parse_phandle(dev->of_node, "link2", 0);
-+	if (!dsi1_node)
-+		return dev_err_probe(dev, -ENODEV, "找不到第二个 DSI 节点\n");
-+
-+	dev_info(dev, "yudi-dbg: 查找第二个 DSI host\n");
-+	dsi1_host = of_find_mipi_dsi_host_by_node(dsi1_node);
-+	of_node_put(dsi1_node);
-+	dev_info(dev, "yudi-dbg: of_find 完成 host=%s\n",
-+		 dsi1_host ? "ok" : "NULL");
-+	if (!dsi1_host) {
-+		dev_info(dev, "yudi-dbg: 第二个 DSI host 未就绪，defer\n");
-+		return -EPROBE_DEFER;
-+	}
-+
-+	ctx->dsi[1] = devm_mipi_dsi_device_register_full(dev, dsi1_host,
-+							 &m80_dsi_info);
-+	if (IS_ERR(ctx->dsi[1]))
-+		return dev_err_probe(dev, PTR_ERR(ctx->dsi[1]),
-+				     "注册第二个 DSI 设备失败\n");
-+
-+	dev_info(dev, "yudi-dbg: 第二个 DSI 设备注册成功\n");
-+
-+	ctx->panel.prepare_prev_first = true;
-+
-+	/* qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_external"（第 15816 行） */
-+	ret = drm_panel_of_backlight(&ctx->panel);
-+	if (ret)
-+		dev_warn(dev, "未找到外部背光（ktz8866）: %d\n", ret);
-+
-+	m80_setup_dsc(ctx);
-+
-+	/*
-+	 * qcom,mdss-dsi-traffic-mode = "burst_mode"（第 15860 行），
-+	 * qcom,mdss-dsi-panel-type = "dsi_video_mode"（第 15865 行）。
-+	 */
-+	for (i = 0; i < M80_NUM_DSI; i++) {
-+		ctx->dsi[i]->lanes = 4;
-+		ctx->dsi[i]->format = MIPI_DSI_FMT_RGB888;
-+		ctx->dsi[i]->mode_flags = MIPI_DSI_MODE_VIDEO |
-+					  MIPI_DSI_MODE_VIDEO_BURST |
-+					  MIPI_DSI_CLOCK_NON_CONTINUOUS;
-+		ctx->dsi[i]->dsc = &ctx->dsc;
-+	}
-+
-+	drm_panel_add(&ctx->panel);
-+
-+	for (i = 0; i < M80_NUM_DSI; i++) {
-+		ret = devm_mipi_dsi_attach(dev, ctx->dsi[i]);
-+		if (ret < 0) {
-+			drm_panel_remove(&ctx->panel);
-+			return dev_err_probe(dev, ret,
-+					     "连接 DSI%d host 失败\n", i);
-+		}
-+	}
-+
-+	return 0;
-+}
-+
-+static void m80_remove(struct mipi_dsi_device *dsi)
-+{
-+	struct m80_panel *ctx = mipi_dsi_get_drvdata(dsi);
-+
-+	drm_panel_remove(&ctx->panel);
-+}
-+
-+static const struct of_device_id m80_of_match[] = {
-+	{ .compatible = "xiaomi,m80-42-02-0a" },
-+	{ /* sentinel */ }
-+};
-+MODULE_DEVICE_TABLE(of, m80_of_match);
-+
-+static struct mipi_dsi_driver m80_driver = {
-+	.probe = m80_probe,
-+	.remove = m80_remove,
-+	.driver = {
-+		.name = "panel-xiaomi-m80",
-+		.of_match_table = m80_of_match,
-+	},
-+};
-+module_mipi_dsi_driver(m80_driver);
-+
-+MODULE_AUTHOR("Trae <trae@example.com>");
-+MODULE_DESCRIPTION("Xiaomi Pad 6 Max 14 (yudi) M80 42 02 0A dual-DSI DSC panel");
-+MODULE_LICENSE("GPL");
-diff --git a/drivers/hid/hid-nanosic.c b/drivers/hid/hid-nanosic.c
-index 4c4c8cd7c..f7c7755e8 100644
---- a/drivers/hid/hid-nanosic.c
-+++ b/drivers/hid/hid-nanosic.c
-@@ -453,6 +453,7 @@ enum nanosic_i2c_operation {
- struct nanosic {
- 	struct i2c_client *client;
- 	struct regulator *vdd;
-+	struct regulator *dvdd;
- 	struct gpio_desc *reset_gpio;
- 	struct gpio_desc *wake_gpio;
- 	struct hid_device *hid[NANOSIC_HID_COUNT];
-@@ -1040,6 +1041,8 @@ static void nanosic_power_off(void *data)
- 	cancel_delayed_work_sync(&nano->idle_work);
- 	gpiod_set_value_cansleep(nano->wake_gpio, 0);
- 	gpiod_set_value_cansleep(nano->reset_gpio, 1);
-+	if (nano->dvdd)
-+		regulator_disable(nano->dvdd);
- 	regulator_disable(nano->vdd);
- }
- 
-@@ -1052,6 +1055,19 @@ static int nanosic_power_on(struct nanosic *nano)
- 	if (ret)
- 		return ret;
- 
-+	/*
-+	 * yudi's bridge has a second rail (dvdd, pm8350c_l12) that the vendor
-+	 * tree toggles together with vdd. Optional so boards without it (liuqin)
-+	 * keep working.
-+	 */
-+	if (nano->dvdd) {
-+		ret = regulator_enable(nano->dvdd);
-+		if (ret) {
-+			regulator_disable(nano->vdd);
-+			return ret;
-+		}
-+	}
-+
- 	/*
- 	 * Reset is still asserted from the descriptor request. regulator_enable()
- 	 * has already honoured the fixed regulator's startup-delay-us, so release
-@@ -1142,6 +1158,15 @@ static int nanosic_probe(struct i2c_client *client)
- 		return dev_err_probe(dev, PTR_ERR(nano->vdd),
- 				     "failed to get vdd supply\n");
- 
-+	nano->dvdd = devm_regulator_get_optional(dev, "dvdd");
-+	if (IS_ERR(nano->dvdd)) {
-+		if (PTR_ERR(nano->dvdd) == -ENODEV)
-+			nano->dvdd = NULL;
-+		else
-+			return dev_err_probe(dev, PTR_ERR(nano->dvdd),
-+					     "failed to get dvdd supply\n");
-+	}
-+
- 	ret = nanosic_irqs_get(nano);
- 	if (ret)
- 		return ret;
-diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
-index 28ce7db50..2b5b17d2e 100644
---- a/drivers/input/touchscreen/Kconfig
-+++ b/drivers/input/touchscreen/Kconfig
-@@ -669,6 +669,20 @@ config TOUCHSCREEN_NOVATEK_NVT_TS
- 	  To compile this driver as a module, choose M here: the
- 	  module will be called novatek-nvt-ts.
- 
-+config TOUCHSCREEN_NOVATEK_NT36532_SPI
-+	tristate "Novatek NT36532 SPI touchscreen support"
-+	depends on SPI
-+	depends on DRM || DRM = n
-+	help
-+	  Say Y here if you have a Novatek NT36532 touchscreen connected over
-+	  SPI.  The driver downloads its RAM firmware after the associated
-+	  MIPI panel is prepared, so a "panel" phandle should be present in
-+	  the device tree.
-+	  If unsure, say N.
-+
-+	  To compile this driver as a module, choose M here: the
-+	  module will be called novatek-nt36532-spi.
-+
- config TOUCHSCREEN_IMAGIS
- 	tristate "Imagis touchscreen support"
++	  Say Y or M if your system has a Parade PS5169 USB Type-C redriver
++	  chip found on some devices with a Type-C port.
++
+ config TYPEC_MUX_PS883X
+ 	tristate "Parade PS883x Type-C retimer driver"
  	depends on I2C
-diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
-index 4eaac8bd4..8c033327d 100644
---- a/drivers/input/touchscreen/Makefile
-+++ b/drivers/input/touchscreen/Makefile
-@@ -68,6 +68,7 @@ obj-$(CONFIG_TOUCHSCREEN_MSG2638)	+= msg2638.o
- obj-$(CONFIG_TOUCHSCREEN_MTOUCH)	+= mtouch.o
- obj-$(CONFIG_TOUCHSCREEN_MK712)		+= mk712.o
- obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NVT_TS)	+= novatek-nvt-ts.o
-+obj-$(CONFIG_TOUCHSCREEN_NOVATEK_NT36532_SPI)	+= novatek-nt36532-spi.o
- obj-$(CONFIG_TOUCHSCREEN_HP600)		+= hp680_ts_input.o
- obj-$(CONFIG_TOUCHSCREEN_HP7XX)		+= jornada720_ts.o
- obj-$(CONFIG_TOUCHSCREEN_IPAQ_MICRO)	+= ipaq-micro-ts.o
-diff --git a/drivers/input/touchscreen/novatek-nt36532-spi.c b/drivers/input/touchscreen/novatek-nt36532-spi.c
+diff --git a/drivers/usb/typec/mux/Makefile b/drivers/usb/typec/mux/Makefile
+index b4f599eb5..c775bfa12 100644
+--- a/drivers/usb/typec/mux/Makefile
++++ b/drivers/usb/typec/mux/Makefile
+@@ -6,6 +6,7 @@ obj-$(CONFIG_TYPEC_MUX_PI3USB30532)	+= pi3usb30532.o
+ obj-$(CONFIG_TYPEC_MUX_INTEL_PMC)	+= intel_pmc_mux.o
+ obj-$(CONFIG_TYPEC_MUX_IT5205)		+= it5205.o
+ obj-$(CONFIG_TYPEC_MUX_NB7VPQ904M)	+= nb7vpq904m.o
++obj-$(CONFIG_TYPEC_MUX_PS5169)		+= ps5169.o
+ obj-$(CONFIG_TYPEC_MUX_PS883X)		+= ps883x.o
+ obj-$(CONFIG_TYPEC_MUX_PTN36502)	+= ptn36502.o
+ obj-$(CONFIG_TYPEC_MUX_TUSB1046)	+= tusb1046.o
+diff --git a/drivers/usb/typec/mux/ps5169.c b/drivers/usb/typec/mux/ps5169.c
 new file mode 100644
-index 000000000..6635925da
+index 000000000..96314a6d5
 --- /dev/null
-+++ b/drivers/input/touchscreen/novatek-nt36532-spi.c
-@@ -0,0 +1,1551 @@
++++ b/drivers/usb/typec/mux/ps5169.c
+@@ -0,0 +1,803 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
-+ * Novatek NT36532 SPI touchscreen driver.
++ * Parade PS5169 USB Type-C DP/USB3 redriver
 + *
-+ * Target: Xiaomi Pad 6 Max 14 ("yudi", SM8475), Novatek NT36532 on spi@990000
-+ * (GENI QUPv3 SE4, chip select 0).  The touch controller shares its die with
-+ * the MIPI panel, so the panel's prepare() sequence resets the touch MCU and
-+ * wipes its RAM firmware.  The firmware therefore has to be downloaded after
-+ * every panel prepare; that is done from the DRM panel follower callbacks.
-+ *
-+ * Ported from the vendor driver shipped with the Xiaomi open source kernel:
-+ *   branch yudi-t-oss,
-+ *   drivers/input/touchscreen/nt36xxx/{nt36xxx.c,nt36xxx_fw_update.c,
-+ *                                    nt36xxx_mem_map.h}
-+ * The NT36532 register maps (single and cascade) and the HW-CRC/auto-copy
-+ * download flow follow that source.  Android-only pieces (xiaomi_touch platform
-+ * device, procfs/debugfs interfaces, CONFIG_DRM_PANEL_NOTIFY, trusted-touch,
-+ * MP tests, gesture mode) are intentionally dropped.
-+ *
-+ * SPI wire format (Novatek NT36xxx):
-+ *   - a 23-bit register space is selected with the 0xFF "set page" command:
-+ *     [0xFF, addr >> 15, addr >> 7]
-+ *   - the low 7 bits of the address are then the first byte of the frame,
-+ *     with bit 7 set for writes and cleared for reads
-+ *   - reads shift out one dummy byte: rx[0] is the echoed command, rx[1] is
-+ *     a dummy, data starts at rx[2]
-+ * There is no separate 0x03/0x04 opcode on this transport; 0x03/0x04 appear
-+ * only in the flash-command path of the I2C variant, which is not used here.
++ * 寄存器映射、EQ 表与模式切换时序取自 vendor
++ * drivers/usb/misc/ssusb-redriver-ps5169.c，
++ * 事件机改为 mainline 的 typec_switch / typec_mux。
 + */
 +
 +#include <linux/delay.h>
-+#include <linux/firmware.h>
 +#include <linux/gpio.h>
-+#include <linux/input.h>
-+#include <linux/input/mt.h>
-+#include <linux/interrupt.h>
-+#include <linux/ktime.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
 +#include <linux/module.h>
 +#include <linux/mutex.h>
 +#include <linux/of.h>
 +#include <linux/of_gpio.h>
-+#include <linux/slab.h>
-+#include <linux/spi/spi.h>
-+#include <linux/workqueue.h>
++#include <linux/pm.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <linux/usb/typec_altmode.h>
++#include <linux/usb/typec_dp.h>
++#include <linux/usb/typec_mux.h>
 +
-+#include <drm/drm_panel.h>
++/* DP EQ：0x52 bit6:4、0x5e bit2:0 */
++#define PS5169_DP_EQ0_REG		0x52
++#define PS5169_DP_EQ0_MASK		0x70
++#define PS5169_DP_EQ1_REG		0x5e
++#define PS5169_DP_EQ1_MASK		0x07
++#define PS5169_DP_EQ_DEFAULT		0
 +
-+#define NVT_NAME			"nt36532-spi"
-+#define NVT_TS_NAME			"NVTCapacitiveTouchScreen"
-+#define NVT_PEN_NAME			"NVTCapacitivePen"
-+
-+#define NVT_MAX_FINGERS			10
-+#define NVT_MAX_PRESSURE		1000
-+#define NVT_PEN_PRESSURE_MAX		4095
-+#define NVT_PEN_DISTANCE_MAX		1
-+#define NVT_PEN_TILT_MIN		(-60)
-+#define NVT_PEN_TILT_MAX		60
-+
-+/* 面板有效区域，用于给手写笔设备填 X/Y 分辨率（libinput 必需）。 */
-+#define NVT_PANEL_WIDTH_MM		301
-+#define NVT_PANEL_HEIGHT_MM		188
-+
-+/* Firmware reports tenths of a pixel; the input device reports pixels. */
-+#define NVT_COORD_SCALE			10
-+#define NVT_DEFAULT_WIDTH		1800
-+#define NVT_DEFAULT_HEIGHT		2880
-+
-+/*
-+ * 手写笔与手指共用同一颗 TDDI，报告同样是 1/10 像素、传感器坐标系。
-+ * 手机的厂商驱动里 stylus-resol-double 只用于打印日志（stock
-+ * nt36532_touch.ko 的笔量程硬编码为 10 倍），因此默认仍按 10 处理；
-+ * 若某块板子的笔确实只有 1 倍，可通过 pen_scale=1 覆盖。
-+ */
-+static int nvt_pen_scale = NVT_COORD_SCALE;
-+module_param_named(pen_scale, nvt_pen_scale, int, 0644);
-+MODULE_PARM_DESC(pen_scale, "Pen report units per panel pixel (default 10)");
-+
-+#define NVT_DUMMY_BYTES			1
-+#define NVT_TRANSFER_LEN		(63 * 1024)
-+#define NVT_READ_LEN			(2 * 1024)
-+
-+#define NVT_ENG_RST_ADDR		0x7FFF80
-+
-+#define NVT_EVENT_MAP_HOST_CMD		0x50
-+#define NVT_EVENT_MAP_HANDSHAKING	0x51
-+#define NVT_EVENT_MAP_RESET_COMPLETE	0x60
-+#define NVT_EVENT_MAP_FWINFO		0x78
-+
-+#define NVT_RESET_STATE_INIT		0xA0
-+#define NVT_RESET_STATE_REK		0xA1
-+#define NVT_RESET_STATE_REK_FINISH	0xA2
-+#define NVT_RESET_STATE_MAX		0xAF
-+
-+#define NVT_POINT_DATA_LEN		65
-+#define NVT_PEN_DATA_LEN		14
-+#define NVT_POINT_CHECKSUM_LEN		65
-+
-+#define NVT_FLASH_SECTOR_SIZE		4096
-+#define NVT_FLASH_END_FLAG_LEN		3
-+
-+struct nvt_mem_map {
-+	u32 event_buf_addr;
-+	u32 boot_rdy_addr;
-+	u32 por_cd_addr;
-+	u32 tx_auto_copy_en;
-+	u32 spi_dma_tx_info;
-+	u32 bld_length_addr;
-+	u32 ilm_length_addr;
-+	u32 dlm_length_addr;
-+	u32 bld_des_addr;
-+	u32 ilm_des_addr;
-+	u32 dlm_des_addr;
-+	u32 g_ilm_checksum_addr;
-+	u32 g_dlm_checksum_addr;
-+	u32 r_ilm_checksum_addr;
-+	u32 r_dlm_checksum_addr;
-+	u32 bld_ilm_dlm_crc_addr;
++static const struct ps5169_dp_eq {
++	unsigned int eq0;
++	unsigned int eq1;
++} dp_eq[] = {
++	{0x00, 0x04}, /* 2dB */
++	{0x10, 0x05}, /* 5.5dB */
++	{0x20, 0x06}, /* 6.5dB */
++	{0x30, 0x06}, /* 7.5dB */
++	{0x40, 0x06}, /* 8dB */
++	{0x50, 0x07}, /* 8.5dB */
++	{0x60, 0x07}, /* 9.5dB */
++	{0x70, 0x07}, /* 10dB */
 +};
 +
-+/*
-+ * NT36532 register map.  "yudi" firmware is a cascade build (two TDDI dies),
-+ * which is what the vendor driver selects for the 0x32/0x65/0x03 trim ID.
-+ */
-+static const struct nvt_mem_map nvt_nt36532_cascade_map = {
-+	.event_buf_addr		= 0x125800,
-+	.boot_rdy_addr		= 0x1FB50D,
-+	.por_cd_addr		= 0x1F61C,
-+	.tx_auto_copy_en	= 0x1FC925,
-+	.spi_dma_tx_info	= 0x1FC914,
-+	.bld_length_addr	= 0x1FB538,
-+	.ilm_length_addr	= 0x1FB518,
-+	.dlm_length_addr	= 0x1FB530,
-+	.bld_des_addr		= 0x1FB514,
-+	.ilm_des_addr		= 0x1FB528,
-+	.dlm_des_addr		= 0x1FB52C,
-+	.g_ilm_checksum_addr	= 0x1FB500,
-+	.g_dlm_checksum_addr	= 0x1FB504,
-+	.r_ilm_checksum_addr	= 0x1FB520,
-+	.r_dlm_checksum_addr	= 0x1FB524,
-+	.bld_ilm_dlm_crc_addr	= 0x1FB533,
++/* DP gain：0x5c bit4，1 表示 -0.9dB */
++#define PS5169_DP_GAIN_REG		0x5c
++#define PS5169_DP_GAIN_MASK		BIT(4)
++#define PS5169_DP_GAIN_DEFAULT		0
++
++/* USB TX EQ：0x50 bit6:4、0x5d bit6:4、0x54 bit7:4 */
++#define PS5169_USB_TX_EQ0_REG		0x50
++#define PS5169_USB_TX_EQ0_MASK		0x70
++#define PS5169_USB_TX_EQ1_REG		0x5d
++#define PS5169_USB_TX_EQ1_MASK		0x70
++#define PS5169_USB_TX_EQ2_REG		0x54
++#define PS5169_USB_TX_EQ2_MASK		0xf0
++#define PS5169_USB_TX_EQ_DEFAULT	1
++
++static const struct ps5169_usb_tx_eq {
++	unsigned int eq0;
++	unsigned int eq1;
++	unsigned int eq2;
++} usb_tx_eq[] = {
++	{0x00, 0x40, 0x00}, /* 2dB */
++	{0x10, 0x50, 0x10}, /* 5.5dB */
++	{0x20, 0x60, 0x10}, /* 6.5dB */
++	{0x30, 0x60, 0x50}, /* 7.5dB */
++	{0x40, 0x60, 0xc0}, /* 8dB */
++	{0x50, 0x70, 0x50}, /* 8.5dB */
++	{0x60, 0x70, 0xf0}, /* 9.5dB */
++	{0x70, 0x70, 0xf0}, /* 10dB */
 +};
 +
-+struct nvt_bin_map {
-+	u32 bin_addr;
-+	u32 sram_addr;
-+	u32 size;
-+	u32 crc;
-+	char name[12];
++/* USB TX gain：0x5c bit0 */
++#define PS5169_USB_TX_GAIN_REG		0x5c
++#define PS5169_USB_TX_GAIN_MASK		BIT(0)
++#define PS5169_USB_TX_GAIN_DEFAULT	0
++
++/* USB RX EQ：0x51 bit6:4、0x77 bit7:4、0x54 bit3:0、0x78 bit7:5/0 */
++#define PS5169_USB_RX_EQ0_REG		0x51
++#define PS5169_USB_RX_EQ0_MASK		0x70
++#define PS5169_USB_RX_EQ1_REG		0x77
++#define PS5169_USB_RX_EQ1_MASK		0xf0
++#define PS5169_USB_RX_EQ2_REG		0x54
++#define PS5169_USB_RX_EQ2_MASK		0x0f
++#define PS5169_USB_RX_EQ3_REG		0x78
++#define PS5169_USB_RX_EQ3_MASK		0xe1
++#define PS5169_USB_RX_EQ_DEFAULT	0
++
++static const struct ps5169_usb_rx_eq {
++	unsigned int eq0;
++	unsigned int eq1;
++	unsigned int eq2;
++	unsigned int eq3;
++} usb_rx_eq[] = {
++	{0x86, 0x00, 0x00, 0x20}, /* 5.2dB */
++	{0x96, 0x00, 0x01, 0x20}, /* 6dB */
++	{0xa6, 0x50, 0x01, 0x40}, /* 7dB */
++	{0xb6, 0x50, 0x05, 0x40}, /* 8dB */
++	{0xc6, 0xb0, 0x0c, 0x80}, /* 8.8dB */
++	{0xd6, 0xf0, 0x05, 0x80}, /* 9.6dB */
++	{0xe6, 0xf0, 0x0f, 0x80}, /* 10.4dB */
++	{0xf6, 0x30, 0x0f, 0xa1}, /* 11.2dB */
 +};
 +
-+/* 供面板驱动在 prepare 后调用（symbol_get 软依赖） */
-+void nvt_touch_force_reinit(void);
++/* USB RX gain：0x5c bit2 */
++#define PS5169_USB_RX_GAIN_REG		0x5c
++#define PS5169_USB_RX_GAIN_MASK		BIT(2)
++#define PS5169_USB_RX_GAIN_DEFAULT	0
 +
-+struct nvt_ts_data {	struct spi_device *spi;
-+	struct input_dev *input;
-+	struct input_dev *pen_input;
-+	struct drm_panel_follower panel_follower;
++/* 模式配置寄存器 */
++#define PS5169_CONFIG_REG		0x40
++#define PS5169_PD_ACTIVE		BIT(7)
++#define PS5169_USB3_EN			BIT(6)
++#define PS5169_DP_EN			BIT(5)
++#define PS5169_FLIPPED			BIT(4)
++#define PS5169_EMODE			BIT(3)
 +
-+	struct mutex lock;		/* serializes report and firmware access */
-+	struct mutex buf_lock;		/* serializes SPI transfers */
-+	u8 *txbuf;
-+	u8 *rxbuf;
-+	u8 *fwbuf;
++/* 软复位 / 初始化 */
++#define PS5169_RESET_REG		0x9d
++#define PS5169_RESET_BIT		BIT(7)
++#define PS5169_U1_RXDET_REG		0x04
++#define PS5169_U1_RXDET_VAL		0x44
 +
-+	const struct nvt_mem_map *mmap;
-+	struct nvt_bin_map *bin_map;
-+	u32 partition;
-+	bool cascade;
++/* AUX / HPD */
++#define PS5169_AUX_REG			0xa0
++#define PS5169_AUX_DISABLE		BIT(1)
++#define PS5169_HPD_REG			0xa1
++#define PS5169_HPD_HIGH			BIT(2)
 +
-+	u8 hw_crc;
-+	u8 fw_ver;
-+	u8 x_num;
-+	u8 y_num;
-+	u16 abs_x_max;
-+	u16 abs_y_max;
-+	u8 max_touch_num;
++/* USB RX 50 欧端接（LFPS 微调） */
++#define PS5169_USB_RX1_LFPS_REG	0x8d
++#define PS5169_USB_RX2_LFPS_REG	0x90
++#define PS5169_USB_RX_LFPS_50OHM	BIT(0)
 +
-+	int irq;
-+	int irq_gpio;
-+	u32 swrst_n8_addr;
++/* 芯片 ID */
++#define PS5169_CHIP_ID_REG		0xac
++#define PS5169_CHIP_ID			0x6987
 +
-+	bool pen_support;
-+	bool wgp_stylus;
-+	u8 pen_scale;
-+	bool inverted_x;
-+	bool inverted_y;
-+
-+	const char *fw_name;
-+	bool follower_registered;
-+	bool ready;
-+	bool stopping;
-+	bool irq_enabled;
-+	struct work_struct fw_work;
++enum ps5169_opmode {
++	PS5169_OP_SAFE,
++	PS5169_OP_USB,
++	PS5169_OP_DP,
++	PS5169_OP_USB_DP,
 +};
 +
-+static const u16 nvt_spi_trim_id[6] = { 0xFF, 0xFF, 0xFF, 0x32, 0x65, 0x03 };
++struct ps5169 {
++	struct device *dev;
++	struct i2c_client *client;
++	struct regmap *regmap;
++	struct regulator *vdd;
 +
-+/*
-+ * 片内 trim/软复位寄存器组。NT36532 的 trim 在 0x1FB104，复位在 0x1FB43E；
-+ * 0x3F004（旧 w/ ISP）和 0x1F64E（legacy w/ ISP）是厂商按顺序回退的地址。
-+ * 依据：yudi 厂商 nt36532_touch.ko 中 nvt_ts_check_chip_ver_trim 的三组
-+ * 候选地址，以及 nt36523/nt36xxx_mem_map.h 的 hw_reg_addr_info
-+ * （0x1FB104/0x1FB43E/0x1FB535）。
-+ */
-+struct nvt_hw_reg_addr {
-+	u32 trim_addr;
-+	u32 swrst_addr;
++	struct gpio_desc *enable_gpio[2];
++	int enable_gpio_cnt;
++	struct gpio_desc *orientation_gpio;
++
++	struct typec_switch_dev *sw;
++	struct typec_mux_dev *mux;
++
++	struct mutex lock; /* 串行化 switch/mux 与 PM 访问 */
++
++	unsigned long mode;
++	enum typec_orientation orientation;
++	enum ps5169_opmode opmode;
++	bool powered;
++
++	u32 dp_eq;
++	u32 dp_gain;
++	u32 usb_tx_eq;
++	u32 usb_tx_gain;
++	u32 usb_rx_eq;
++	u32 usb_rx_gain;
 +};
 +
-+static const struct nvt_hw_reg_addr nvt_trim_addr_table[] = {
-+	{ 0x1FB104, 0x1FB43E },
-+	{ 0x03F004, 0x03F0FE },
-+	{ 0x01F64E, 0x01F01A },
++static const struct regmap_config ps5169_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = 0xff,
 +};
 +
-+/*
-+ * SPI transport.
-+ */
-+static int nvt_spi_raw_xfer(struct nvt_ts_data *ts, u8 *buf, size_t len,
-+			    bool read)
++static int ps5169_write_bits(struct ps5169 *priv, unsigned int reg,
++			     unsigned int val, unsigned int mask)
 +{
-+	struct spi_transfer xfer = {
-+		.tx_buf = ts->txbuf,
-+		.rx_buf = read ? ts->rxbuf : NULL,
-+		.len = len + (read ? NVT_DUMMY_BYTES : 0),
-+	};
-+	int ret;
-+
-+	memset(ts->txbuf, 0, len + NVT_DUMMY_BYTES);
-+	memcpy(ts->txbuf, buf, len);
-+	if (read)
-+		memset(ts->rxbuf, 0, len + NVT_DUMMY_BYTES);
-+
-+	ret = spi_sync_transfer(ts->spi, &xfer, 1);
-+	if (ret)
-+		return ret;
-+
-+	if (read)
-+		memcpy(buf + 1, ts->rxbuf + 2, len - 1);
-+
-+	return 0;
++	return regmap_update_bits(priv->regmap, reg, mask, val);
 +}
 +
-+static int nvt_spi_read(struct nvt_ts_data *ts, u8 *buf, u16 len)
-+{
-+	int ret = -EIO;
-+	int retries;
-+
-+	if (len < 2 || len > NVT_READ_LEN)
-+		return -EINVAL;
-+
-+	mutex_lock(&ts->buf_lock);
-+	buf[0] &= 0x7F;
-+	for (retries = 0; retries < 5; retries++) {
-+		ret = nvt_spi_raw_xfer(ts, buf, len, true);
-+		if (!ret)
-+			break;
-+	}
-+	/* 与厂商一致：重试耗尽一律返回 -EIO，不把底层错误码带出去。 */
-+	if (retries == 5)
-+		ret = -EIO;
-+	mutex_unlock(&ts->buf_lock);
-+
-+	if (ret)
-+		dev_err(&ts->spi->dev, "SPI read failed: %d\n", ret);
-+
-+	return ret;
-+}
-+
-+static int nvt_spi_write(struct nvt_ts_data *ts, u8 *buf, u16 len)
-+{
-+	int ret = -EIO;
-+	int retries;
-+
-+	mutex_lock(&ts->buf_lock);
-+	buf[0] |= 0x80;
-+	for (retries = 0; retries < 5; retries++) {
-+		ret = nvt_spi_raw_xfer(ts, buf, len, false);
-+		if (!ret)
-+			break;
-+	}
-+	if (retries == 5)
-+		ret = -EIO;
-+	mutex_unlock(&ts->buf_lock);
-+
-+	if (ret)
-+		dev_err(&ts->spi->dev, "SPI write failed: %d\n", ret);
-+
-+	return ret;
-+}
-+
-+static int nvt_set_page(struct nvt_ts_data *ts, u32 addr)
-+{
-+	u8 buf[4] = { 0xFF, (addr >> 15) & 0xFF, (addr >> 7) & 0xFF };
-+
-+	return nvt_spi_write(ts, buf, 3);
-+}
-+
-+static int nvt_write_addr(struct nvt_ts_data *ts, u32 addr, u8 data)
-+{
-+	u8 buf[4] = { addr & 0x7F, data };
-+	int ret;
-+
-+	ret = nvt_set_page(ts, addr);
-+	if (ret)
-+		return ret;
-+
-+	return nvt_spi_write(ts, buf, 2);
-+}
-+
-+/*
-+ * Reset and boot helpers.
-+ */
-+static void nvt_eng_reset(struct nvt_ts_data *ts)
-+{
-+	nvt_write_addr(ts, NVT_ENG_RST_ADDR, 0x5A);
-+	mdelay(1);
-+}
-+
-+static void nvt_bootloader_reset(struct nvt_ts_data *ts)
-+{
-+	nvt_write_addr(ts, ts->swrst_n8_addr, 0x69);
-+	mdelay(5);
-+}
-+
-+static void nvt_fw_crc_enable(struct nvt_ts_data *ts)
-+{
-+	u8 clear_cmd[7] = { NVT_EVENT_MAP_RESET_COMPLETE & 0x7F };
-+	u8 crc_cmd[3] = { NVT_EVENT_MAP_HOST_CMD & 0x7F, 0xAE };
-+
-+	nvt_set_page(ts, ts->mmap->event_buf_addr);
-+	nvt_spi_write(ts, clear_cmd, sizeof(clear_cmd));
-+	nvt_spi_write(ts, crc_cmd, sizeof(crc_cmd));
-+}
-+
-+static void nvt_boot_ready(struct nvt_ts_data *ts)
-+{
-+	nvt_write_addr(ts, ts->mmap->boot_rdy_addr, 1);
-+	mdelay(5);
-+
-+	if (!ts->hw_crc) {
-+		nvt_write_addr(ts, ts->mmap->boot_rdy_addr, 0);
-+		nvt_write_addr(ts, ts->mmap->por_cd_addr, 0xA0);
-+	}
-+}
-+
-+static void nvt_tx_auto_copy_mode(struct nvt_ts_data *ts)
-+{
-+	/* NT36532 uses SPI_MST_AUTO_COPY with command 0x56. */
-+	nvt_write_addr(ts, ts->mmap->tx_auto_copy_en, 0x56);
-+}
-+
-+static int nvt_wait_auto_copy(struct nvt_ts_data *ts)
-+{
-+	u8 buf[8];
-+	int i;
-+
-+	for (i = 0; i < 200; i++) {
-+		nvt_set_page(ts, ts->mmap->tx_auto_copy_en);
-+		buf[0] = ts->mmap->tx_auto_copy_en & 0x7F;
-+		buf[1] = 0xFF;
-+		if (!nvt_spi_read(ts, buf, 2) && buf[1] == 0x00)
-+			return 0;
-+		usleep_range(1000, 1100);
-+	}
-+
-+	dev_err(&ts->spi->dev, "auto copy did not complete\n");
-+	return -EIO;
-+}
-+
-+static int nvt_check_fw_reset_state(struct nvt_ts_data *ts, u8 state)
-+{
-+	u8 buf[8];
-+	int retry;
-+	int retry_max = (state == NVT_RESET_STATE_INIT) ? 10 : 50;
-+
-+	nvt_set_page(ts, ts->mmap->event_buf_addr |
-+		     NVT_EVENT_MAP_RESET_COMPLETE);
-+
-+	for (retry = 0; retry <= retry_max; retry++) {
-+		buf[0] = NVT_EVENT_MAP_RESET_COMPLETE;
-+		buf[1] = 0x00;
-+		if (!nvt_spi_read(ts, buf, 6) &&
-+		    buf[1] >= state && buf[1] <= NVT_RESET_STATE_MAX)
-+			return 0;
-+		usleep_range(10000, 11000);
-+	}
-+
-+	dev_err(&ts->spi->dev,
-+		"firmware reset state 0x%02x not reached (read 0x%02x)\n",
-+		state, buf[1]);
-+	return -EIO;
-+}
-+
-+static int nvt_get_fw_info(struct nvt_ts_data *ts)
-+{
-+	u8 buf[64];
-+	int retries = 0;
-+	int ret;
-+
-+retry:
-+	nvt_set_page(ts, ts->mmap->event_buf_addr | NVT_EVENT_MAP_FWINFO);
-+	memset(buf, 0, sizeof(buf));
-+	buf[0] = NVT_EVENT_MAP_FWINFO;
-+	ret = nvt_spi_read(ts, buf, 39);
-+	if (ret)
-+		return ret;
-+
-+	if ((u8)(buf[1] + buf[2]) != 0xFF) {
-+		if (retries++ < 3) {
-+			msleep(20);
-+			goto retry;
-+		}
-+		dev_warn(&ts->spi->dev,
-+			 "broken FW info (0x%02x/0x%02x), keeping defaults\n",
-+			 buf[1], buf[2]);
-+		return -EINVAL;
-+	}
-+
-+	ts->fw_ver = buf[1];
-+	ts->x_num = buf[3];
-+	ts->y_num = buf[4];
-+	ts->abs_x_max = ((u16)buf[5] << 8 | buf[6]) / NVT_COORD_SCALE;
-+	ts->abs_y_max = ((u16)buf[7] << 8 | buf[8]) / NVT_COORD_SCALE;
-+	ts->cascade = buf[34] & 0x01;
-+
-+	dev_info(&ts->spi->dev,
-+		 "fw 0x%02x type 0x%02x, %ux%u grid, %ux%u abs, cascade=%d\n",
-+		 ts->fw_ver, buf[14], ts->x_num, ts->y_num,
-+		 ts->abs_x_max, ts->abs_y_max, ts->cascade);
-+
-+	return 0;
-+}
-+
-+static int nvt_check_chip_id(struct nvt_ts_data *ts)
-+{
-+	u8 buf[8];
-+	size_t set;
-+	int retry;
-+	int i;
-+	int ret = -ENODEV;
-+
-+	/*
-+	 * 厂商按候选表依次尝试芯片内部寄存器组：NT36532 使用第一组，
-+	 * 0x3F004/0x1F64E 只是旧 bootloader 的后备地址。读错地址时
-+	 * SPI 会稳定返回 0xFF，从而误判为不受支持的芯片。
-+	 */
-+	for (set = 0; set < ARRAY_SIZE(nvt_trim_addr_table); set++) {
-+		const struct nvt_hw_reg_addr *regs = &nvt_trim_addr_table[set];
-+
-+		ts->swrst_n8_addr = regs->swrst_addr;
-+
-+		/* MCU 可能还在启动，按厂商做法每组重试 5 次。 */
-+		for (retry = 0; retry < 5; retry++) {
-+			nvt_bootloader_reset(ts);
-+
-+			nvt_set_page(ts, regs->trim_addr);
-+
-+			/*
-+			 * 厂商在读取前先按同样长度写一帧（内容为 0），
-+			 * 再读 7 字节；保持这一时序。
-+			 */
-+			memset(buf, 0, sizeof(buf));
-+			buf[0] = regs->trim_addr & 0x7F;
-+			nvt_spi_write(ts, buf, 7);
-+
-+			memset(buf, 0, sizeof(buf));
-+			buf[0] = regs->trim_addr & 0x7F;
-+			ret = nvt_spi_read(ts, buf, 7);
-+			if (ret) {
-+				msleep(20);
-+				continue;
-+			}
-+
-+			dev_info(&ts->spi->dev,
-+				 "trim ID %02x %02x %02x %02x %02x %02x @0x%06x\n",
-+				 buf[1], buf[2], buf[3], buf[4], buf[5], buf[6],
-+				 regs->trim_addr);
-+
-+			for (i = 0; i < 6; i++) {
-+				if (nvt_spi_trim_id[i] != 0xFF &&
-+				    buf[i + 1] != nvt_spi_trim_id[i])
-+					break;
-+			}
-+
-+			if (i == 6) {
-+				ts->mmap = &nvt_nt36532_cascade_map;
-+				ts->hw_crc = 2;
-+				return 0;
-+			}
-+
-+			msleep(20);
-+		}
-+
-+		ret = -ENODEV;
-+	}
-+
-+	dev_err(&ts->spi->dev, "not a supported NT36532 (trim mismatch)\n");
-+	return ret;
-+}
-+
-+/*
-+ * Firmware download.
-+ */
-+static int nvt_fw_need_write_size(struct nvt_ts_data *ts,
-+				  const struct firmware *fw, size_t *size)
-+{
-+	int sectors = fw->size / NVT_FLASH_SECTOR_SIZE;
-+	int i;
-+
-+	for (i = sectors; i > 0; i--) {
-+		const u8 *flag = fw->data + i * NVT_FLASH_SECTOR_SIZE -
-+				 NVT_FLASH_END_FLAG_LEN;
-+
-+		if (!memcmp(flag, "NVT", NVT_FLASH_END_FLAG_LEN) ||
-+		    !memcmp(flag, "MOD", NVT_FLASH_END_FLAG_LEN)) {
-+			*size = i * NVT_FLASH_SECTOR_SIZE;
-+			return 0;
-+		}
-+	}
-+
-+	dev_err(&ts->spi->dev, "firmware end flag not found\n");
-+	return -EINVAL;
-+}
-+
-+static u32 nvt_checksum(const u8 *data, size_t len)
-+{
-+	u32 checksum = 0;
-+	size_t i;
-+
-+	for (i = 0; i < len + 1; i++)
-+		checksum += data[i];
-+
-+	checksum += len;
-+	return ~checksum + 1;
-+}
-+
-+static u32 nvt_byte_to_word(const u8 *data)
-+{
-+	return data[0] | data[1] << 8 | data[2] << 16 | (u32)data[3] << 24;
-+}
-+
-+static int nvt_bin_header_parser(struct nvt_ts_data *ts, const u8 *data,
-+				 size_t fwsize)
-+{
-+	u32 partition;
-+	u32 pos;
-+	u32 end;
-+	u8 info_sec_num = 0;
-+	u8 ovly_sec_num = 0;
-+	u8 ovly_info;
-+	bool find_bin_header = false;
-+	u32 list;
-+
-+	end = nvt_byte_to_word(data);
-+	ts->cascade = (data[0x20] & 0x02) >> 1;
-+
-+	if (ts->cascade) {
-+		pos = 0x30;
-+		while (pos < end / 2) {
-+			info_sec_num++;
-+			pos += 0x10;
-+		}
-+		info_sec_num++;
-+	} else {
-+		pos = 0x30;
-+		while (pos < end) {
-+			info_sec_num++;
-+			pos += 0x10;
-+		}
-+	}
-+
-+	ovly_info = (data[0x28] & 0x10) >> 4;
-+	ovly_sec_num = ovly_info ? (data[0x28] & 0x0F) : 0;
-+	partition = 2 + ovly_sec_num + info_sec_num;
-+	ts->partition = partition;
-+
-+	dev_info(&ts->spi->dev,
-+		 "fw header: cascade=%d ovly=%u info=%u partitions=%u\n",
-+		 ts->cascade, ovly_sec_num, info_sec_num, partition);
-+
-+	ts->bin_map = kcalloc(partition, sizeof(*ts->bin_map), GFP_KERNEL);
-+	if (!ts->bin_map)
-+		return -ENOMEM;
-+
-+	for (list = 0; list < partition; list++) {
-+		struct nvt_bin_map *b = &ts->bin_map[list];
-+
-+		if (list < 2) {
-+			b->bin_addr = nvt_byte_to_word(&data[list * 12]);
-+			b->sram_addr = nvt_byte_to_word(&data[4 + list * 12]);
-+			b->size = nvt_byte_to_word(&data[8 + list * 12]);
-+			if (ts->hw_crc)
-+				b->crc = nvt_byte_to_word(&data[0x18 + list * 4]);
-+			else if (b->bin_addr + b->size < fwsize)
-+				b->crc = nvt_checksum(&data[b->bin_addr], b->size);
-+			else
-+				return -EINVAL;
-+			strscpy(b->name, list ? "DLM" : "ILM", sizeof(b->name));
-+		}
-+
-+		if (list >= 2 && list < 2 + info_sec_num) {
-+			if (!find_bin_header)
-+				pos = 0x30 + 0x10 * (list - 2);
-+			else if (ts->cascade)
-+				pos = end - 0x10;
-+
-+			b->sram_addr = nvt_byte_to_word(&data[pos]);
-+			b->size = nvt_byte_to_word(&data[pos + 4]);
-+			b->bin_addr = nvt_byte_to_word(&data[pos + 8]);
-+			if (ts->hw_crc)
-+				b->crc = nvt_byte_to_word(&data[pos + 12]);
-+			else if (b->bin_addr + b->size < fwsize)
-+				b->crc = nvt_checksum(&data[b->bin_addr], b->size);
-+			else
-+				return -EINVAL;
-+
-+			if (b->bin_addr < end && b->size) {
-+				strscpy(b->name, "Header", sizeof(b->name));
-+				find_bin_header = true;
-+			} else {
-+				snprintf(b->name, sizeof(b->name), "Info-%u",
-+					 list - 2);
-+			}
-+		}
-+
-+		if (list >= 2 + info_sec_num) {
-+			pos = ts->bin_map[1].bin_addr;
-+			pos += 0x10 * (list - 2 - info_sec_num);
-+
-+			b->sram_addr = nvt_byte_to_word(&data[pos]);
-+			b->size = nvt_byte_to_word(&data[pos + 4]);
-+			b->bin_addr = nvt_byte_to_word(&data[pos + 8]);
-+			if (ts->hw_crc)
-+				b->crc = nvt_byte_to_word(&data[pos + 12]);
-+			else if (b->bin_addr + b->size < fwsize)
-+				b->crc = nvt_checksum(&data[b->bin_addr], b->size);
-+			else
-+				return -EINVAL;
-+			snprintf(b->name, sizeof(b->name), "Overlay-%u",
-+				 list - 2 - info_sec_num);
-+		}
-+
-+		if (b->bin_addr + b->size > fwsize) {
-+			dev_err(&ts->spi->dev,
-+				"partition %u out of firmware bounds\n", list);
-+			return -EINVAL;
-+		}
-+	}
-+
-+	return 0;
-+}
-+
-+static int nvt_write_sram(struct nvt_ts_data *ts, const u8 *fwdata,
-+			  u32 sram_addr, u32 size, u32 bin_addr)
-+{
-+	u32 count = DIV_ROUND_UP(size, NVT_TRANSFER_LEN);
-+	u32 i;
-+	int ret;
-+
-+	for (i = 0; i < count; i++) {
-+		u16 len = min(size, (u32)NVT_TRANSFER_LEN);
-+
-+		ret = nvt_set_page(ts, sram_addr);
-+		if (ret)
-+			return ret;
-+
-+		ts->fwbuf[0] = sram_addr & 0x7F;
-+		memcpy(ts->fwbuf + 1, &fwdata[bin_addr], len);
-+		ret = nvt_spi_write(ts, ts->fwbuf, len + 1);
-+		if (ret)
-+			return ret;
-+
-+		sram_addr += NVT_TRANSFER_LEN;
-+		bin_addr += NVT_TRANSFER_LEN;
-+		size -= NVT_TRANSFER_LEN;
-+	}
-+
-+	return 0;
-+}
-+
-+static int nvt_write_firmware(struct nvt_ts_data *ts, const u8 *fwdata,
-+			      size_t fwsize)
-+{
-+	u32 list;
-+	int ret;
-+
-+	memset(ts->fwbuf, 0, NVT_TRANSFER_LEN + 1);
-+
-+	for (list = 0; list < ts->partition; list++) {
-+		struct nvt_bin_map *b = &ts->bin_map[list];
-+		u32 size = b->size;
-+
-+		if (!size)
-+			continue;
-+
-+		if (b->bin_addr + size > fwsize)
-+			return -EINVAL;
-+
-+		ret = nvt_write_sram(ts, fwdata, b->sram_addr, size + 1,
-+				     b->bin_addr);
-+		if (ret) {
-+			dev_err(&ts->spi->dev, "write %s failed: %d\n",
-+				b->name, ret);
-+			return ret;
-+		}
-+	}
-+
-+	return 0;
-+}
-+
-+static void nvt_set_bld_crc_bank(struct nvt_ts_data *ts, u32 des_addr,
-+				 u32 sram_addr, u32 length_addr, u32 size,
-+				 u32 checksum_addr, u32 crc)
-+{
-+	nvt_set_page(ts, des_addr);
-+	ts->fwbuf[0] = des_addr & 0x7F;
-+	ts->fwbuf[1] = sram_addr & 0xFF;
-+	ts->fwbuf[2] = (sram_addr >> 8) & 0xFF;
-+	ts->fwbuf[3] = (sram_addr >> 16) & 0xFF;
-+	nvt_spi_write(ts, ts->fwbuf, 4);
-+
-+	ts->fwbuf[0] = length_addr & 0x7F;
-+	ts->fwbuf[1] = size & 0xFF;
-+	ts->fwbuf[2] = (size >> 8) & 0xFF;
-+	ts->fwbuf[3] = (size >> 16) & 0xFF;
-+	nvt_spi_write(ts, ts->fwbuf, ts->hw_crc >= 2 ? 4 : 3);
-+
-+	ts->fwbuf[0] = checksum_addr & 0x7F;
-+	ts->fwbuf[1] = crc & 0xFF;
-+	ts->fwbuf[2] = (crc >> 8) & 0xFF;
-+	ts->fwbuf[3] = (crc >> 16) & 0xFF;
-+	ts->fwbuf[4] = (crc >> 24) & 0xFF;
-+	nvt_spi_write(ts, ts->fwbuf, 5);
-+}
-+
-+static void nvt_set_bld_hw_crc(struct nvt_ts_data *ts)
-+{
-+	nvt_set_bld_crc_bank(ts, ts->mmap->ilm_des_addr,
-+			     ts->bin_map[0].sram_addr,
-+			     ts->mmap->ilm_length_addr,
-+			     ts->bin_map[0].size,
-+			     ts->mmap->g_ilm_checksum_addr,
-+			     ts->bin_map[0].crc);
-+	nvt_set_bld_crc_bank(ts, ts->mmap->dlm_des_addr,
-+			     ts->bin_map[1].sram_addr,
-+			     ts->mmap->dlm_length_addr,
-+			     ts->bin_map[1].size,
-+			     ts->mmap->g_dlm_checksum_addr,
-+			     ts->bin_map[1].crc);
-+}
-+
-+static void nvt_read_bld_hw_crc(struct nvt_ts_data *ts)
-+{
-+	u8 buf[8] = { 0 };
-+	u32 g_crc, r_crc;
-+
-+	nvt_set_page(ts, ts->mmap->bld_ilm_dlm_crc_addr);
-+	buf[0] = ts->mmap->bld_ilm_dlm_crc_addr & 0x7F;
-+	nvt_spi_read(ts, buf, 2);
-+	dev_err(&ts->spi->dev,
-+		"crc_done=%d ilm_flag=%d dlm_flag=%d\n",
-+		(buf[1] >> 2) & 1, buf[1] & 1, (buf[1] >> 1) & 1);
-+
-+	nvt_set_page(ts, ts->mmap->g_ilm_checksum_addr);
-+	buf[0] = ts->mmap->g_ilm_checksum_addr & 0x7F;
-+	nvt_spi_read(ts, buf, 5);
-+	g_crc = nvt_byte_to_word(&buf[1]);
-+
-+	nvt_set_page(ts, ts->mmap->r_ilm_checksum_addr);
-+	buf[0] = ts->mmap->r_ilm_checksum_addr & 0x7F;
-+	nvt_spi_read(ts, buf, 5);
-+	r_crc = nvt_byte_to_word(&buf[1]);
-+	dev_err(&ts->spi->dev,
-+		"ILM bin=0x%08x golden=0x%08x read=0x%08x\n",
-+		ts->bin_map[0].crc, g_crc, r_crc);
-+
-+	nvt_set_page(ts, ts->mmap->g_dlm_checksum_addr);
-+	buf[0] = ts->mmap->g_dlm_checksum_addr & 0x7F;
-+	nvt_spi_read(ts, buf, 5);
-+	g_crc = nvt_byte_to_word(&buf[1]);
-+
-+	nvt_set_page(ts, ts->mmap->r_dlm_checksum_addr);
-+	buf[0] = ts->mmap->r_dlm_checksum_addr & 0x7F;
-+	nvt_spi_read(ts, buf, 5);
-+	r_crc = nvt_byte_to_word(&buf[1]);
-+	dev_err(&ts->spi->dev,
-+		"DLM bin=0x%08x golden=0x%08x read=0x%08x\n",
-+		ts->bin_map[1].crc, g_crc, r_crc);
-+}
-+
-+static int nvt_download_firmware_hw_crc(struct nvt_ts_data *ts,
-+					const struct firmware *fw)
-+{
-+	int retry;
-+	int ret;
-+
-+	for (retry = 0; retry < 3; retry++) {
-+		nvt_bootloader_reset(ts);
-+		nvt_set_bld_hw_crc(ts);
-+
-+		if (ts->cascade) {
-+			nvt_tx_auto_copy_mode(ts);
-+			ret = nvt_write_firmware(ts, fw->data, fw->size);
-+			if (!ret)
-+				ret = nvt_wait_auto_copy(ts);
-+		} else {
-+			ret = nvt_write_firmware(ts, fw->data, fw->size);
-+		}
-+		if (ret)
-+			continue;
-+
-+		nvt_fw_crc_enable(ts);
-+		nvt_boot_ready(ts);
-+
-+		ret = nvt_check_fw_reset_state(ts, NVT_RESET_STATE_INIT);
-+		if (!ret)
-+			return 0;
-+	}
-+
-+	nvt_read_bld_hw_crc(ts);
-+	return ret ?: -EIO;
-+}
-+
-+static int nvt_check_fw_checksum(struct nvt_ts_data *ts)
-+{
-+	u32 len = ts->partition * 4;
-+	u32 list;
-+	int ret;
-+
-+	memset(ts->fwbuf, 0, len + 1);
-+	nvt_set_page(ts, ts->mmap->r_ilm_checksum_addr);
-+	ts->fwbuf[0] = ts->mmap->r_ilm_checksum_addr & 0x7F;
-+	ret = nvt_spi_read(ts, ts->fwbuf, len + 1);
-+	if (ret)
-+		return ret;
-+
-+	for (list = 0; list < ts->partition; list++) {
-+		u32 fw_crc = nvt_byte_to_word(&ts->fwbuf[1 + list * 4]);
-+
-+		if (!ts->bin_map[list].size)
-+			continue;
-+		if (ts->bin_map[list].crc != fw_crc) {
-+			dev_err(&ts->spi->dev,
-+				"partition %u checksum 0x%08x != 0x%08x\n",
-+				list, ts->bin_map[list].crc, fw_crc);
-+			return -EIO;
-+		}
-+	}
-+
-+	return 0;
-+}
-+
-+static int nvt_download_firmware_sw_crc(struct nvt_ts_data *ts,
-+					const struct firmware *fw)
-+{
-+	int retry;
-+	int ret;
-+
-+	for (retry = 0; retry < 3; retry++) {
-+		nvt_eng_reset(ts);
-+		nvt_bootloader_reset(ts);
-+		nvt_write_addr(ts, ts->mmap->event_buf_addr |
-+			       NVT_EVENT_MAP_RESET_COMPLETE, 0x00);
-+
-+		ret = nvt_write_firmware(ts, fw->data, fw->size);
-+		if (ret)
-+			continue;
-+
-+		nvt_boot_ready(ts);
-+		ret = nvt_check_fw_reset_state(ts, NVT_RESET_STATE_INIT);
-+		if (!ret)
-+			ret = nvt_check_fw_checksum(ts);
-+		if (!ret)
-+			return 0;
-+	}
-+
-+	return ret ?: -EIO;
-+}
-+
-+static int nvt_update_firmware(struct nvt_ts_data *ts, const char *name)
-+{
-+	const struct firmware *fw;
-+	size_t need_size;
-+	ktime_t start;
-+	int ret;
-+
-+	if (!name)
-+		return -ENOENT;
-+
-+	ret = request_firmware(&fw, name, &ts->spi->dev);
-+	if (ret) {
-+		dev_err(&ts->spi->dev, "cannot load %s: %d\n", name, ret);
-+		return ret;
-+	}
-+
-+	ret = nvt_fw_need_write_size(ts, fw, &need_size);
-+	if (ret)
-+		goto out;
-+
-+	if (fw->data[need_size - NVT_FLASH_SECTOR_SIZE] +
-+	    fw->data[need_size - NVT_FLASH_SECTOR_SIZE + 1] != 0xFF) {
-+		dev_err(&ts->spi->dev, "bad firmware version pair\n");
-+		ret = -ENOEXEC;
-+		goto out;
-+	}
-+
-+	ret = nvt_bin_header_parser(ts, fw->data, fw->size);
-+	if (ret)
-+		goto out;
-+
-+	start = ktime_get();
-+
-+	if (ts->hw_crc)
-+		ret = nvt_download_firmware_hw_crc(ts, fw);
-+	else
-+		ret = nvt_download_firmware_sw_crc(ts, fw);
-+
-+	if (!ret)
-+		dev_info(&ts->spi->dev, "firmware %s downloaded in %lld us\n",
-+			 name, ktime_us_delta(ktime_get(), start));
-+	else
-+		dev_err(&ts->spi->dev, "firmware download failed: %d\n", ret);
-+
-+out:
-+	kfree(ts->bin_map);
-+	ts->bin_map = NULL;
-+	release_firmware(fw);
-+	return ret;
-+}
-+
-+/*
-+ * Interrupt and multi-touch reporting.
-+ */
-+/*
-+ * yudi: NT36532 的传感器坐标系相对面板转了 90°（转置），实机验证
-+ * （A/D 正常、B/C 互换）得到：
-+ *   screen_x = raw_y * abs_x_max / abs_y_max
-+ *   screen_y = abs_y_max - raw_x * abs_y_max / abs_x_max
-+ * raw_x/raw_y 已换算为像素量级，量程分别为 2880/1800。
-+ */
-+static void nvt_rotate_xy(struct nvt_ts_data *ts, u32 raw_x, u32 raw_y,
-+			  u32 *x, u32 *y)
-+{
-+	*x = raw_y * ts->abs_x_max / ts->abs_y_max;
-+	*y = ts->abs_y_max - raw_x * ts->abs_y_max / ts->abs_x_max;
-+}
-+
-+static bool nvt_fw_recovery(u8 *point_data)
++/* 使能引脚上电/掉电 */
++static void ps5169_power_off(struct ps5169 *priv)
 +{
 +	int i;
 +
-+	for (i = 1; i < 7; i++)
-+		if (point_data[i] != 0x77)
-+			return false;
-+
-+	return true;
-+}
-+
-+static bool nvt_wdt_fw_recovery(u8 *point_data)
-+{
-+	static u8 recovery_cnt;
-+	int i;
-+
-+	recovery_cnt++;
-+	for (i = 1; i < 7; i++) {
-+		if (point_data[i] != 0xFD && point_data[i] != 0xFE) {
-+			recovery_cnt = 0;
-+			break;
-+		}
-+	}
-+
-+	if (recovery_cnt > 10) {
-+		recovery_cnt = 0;
-+		return true;
-+	}
-+
-+	return false;
-+}
-+
-+static int nvt_point_checksum(u8 *buf, u8 length)
-+{
-+	u8 checksum = 0;
-+	int i;
-+
-+	for (i = 0; i < length - 1; i++)
-+		checksum += buf[i + 1];
-+
-+	checksum = ~checksum + 1;
-+	if (checksum != buf[length]) {
-+		pr_err_ratelimited("nt36532: touch packet checksum mismatch\n");
-+		return -EIO;
-+	}
-+
-+	return 0;
-+}
-+
-+static void nvt_report_pen(struct nvt_ts_data *ts, u8 *pen)
-+{
-+	u8 format = pen[0];
-+	u32 x, y, pressure, distance;
-+	int tilt_x, tilt_y;
-+	bool btn1, btn2;
-+
-+	if (format == 0xFF) {
-+		input_report_abs(ts->pen_input, ABS_X, 0);
-+		input_report_abs(ts->pen_input, ABS_Y, 0);
-+		input_report_abs(ts->pen_input, ABS_PRESSURE, 0);
-+		input_report_abs(ts->pen_input, ABS_TILT_X, 0);
-+		input_report_abs(ts->pen_input, ABS_TILT_Y, 0);
-+		input_report_abs(ts->pen_input, ABS_DISTANCE, 0);
-+		input_report_key(ts->pen_input, BTN_TOUCH, 0);
-+		input_report_key(ts->pen_input, BTN_TOOL_PEN, 0);
-+		input_report_key(ts->pen_input, BTN_STYLUS, 0);
-+		input_report_key(ts->pen_input, BTN_STYLUS2, 0);
-+		input_sync(ts->pen_input);
-+		return;
-+	}
-+
-+	if (format != 0x01)
++	if (!priv->powered)
 +		return;
 +
-+	/*
-+	 * 手写笔与手指共用同一传感器坐标系（1/10 像素、传感器方向），
-+	 * 因此必须和 nvt_irq_thread() 里的手指路径做同样的缩放、90° 转置
-+	 * 与镜像；否则坐标会超出量程，libinput 也会按错误比例映射。
-+	 */
-+	x = (u32)pen[1] << 8 | pen[2];
-+	y = (u32)pen[3] << 8 | pen[4];
++	for (i = priv->enable_gpio_cnt - 1; i >= 0; i--)
++		gpiod_set_value_cansleep(priv->enable_gpio[i], 0);
 +
-+	if (x > ts->abs_x_max * ts->pen_scale ||
-+	    y > ts->abs_y_max * ts->pen_scale)
-+		return;
++	if (priv->vdd)
++		regulator_disable(priv->vdd);
 +
-+	x /= ts->pen_scale;
-+	y /= ts->pen_scale;
-+
-+	nvt_rotate_xy(ts, x, y, &x, &y);
-+
-+	if (ts->inverted_x)
-+		x = ts->abs_x_max - x;
-+	if (ts->inverted_y)
-+		y = ts->abs_y_max - y;
-+
-+	if (x > ts->abs_x_max - 1)
-+		x = ts->abs_x_max - 1;
-+	if (y > ts->abs_y_max - 1)
-+		y = ts->abs_y_max - 1;
-+
-+	pressure = (u32)pen[5] << 8 | pen[6];
-+	distance = (u32)pen[9] << 8 | pen[10];
-+	tilt_x = (s8)pen[7];
-+	tilt_y = (s8)pen[8];
-+	btn1 = pen[11] & 0x01;
-+	btn2 = (pen[11] >> 1) & 0x01;
-+
-+	input_report_abs(ts->pen_input, ABS_X, x);
-+	input_report_abs(ts->pen_input, ABS_Y, y);
-+	input_report_abs(ts->pen_input, ABS_PRESSURE, pressure);
-+	input_report_abs(ts->pen_input, ABS_TILT_X, tilt_x);
-+	input_report_abs(ts->pen_input, ABS_TILT_Y, tilt_y);
-+	input_report_abs(ts->pen_input, ABS_DISTANCE, distance);
-+	input_report_key(ts->pen_input, BTN_TOUCH, !!pressure);
-+	input_report_key(ts->pen_input, BTN_TOOL_PEN, !!distance || !!pressure);
-+	input_report_key(ts->pen_input, BTN_STYLUS, btn1);
-+	input_report_key(ts->pen_input, BTN_STYLUS2, btn2);
-+	input_sync(ts->pen_input);
++	priv->powered = false;
 +}
 +
-+static irqreturn_t nvt_irq_thread(int irq, void *data)
++static int ps5169_power_on(struct ps5169 *priv)
 +{
-+	struct nvt_ts_data *ts = data;
-+	u8 point_data[NVT_POINT_DATA_LEN + NVT_PEN_DATA_LEN + 1];
-+	u8 press_id[NVT_MAX_FINGERS] = { 0 };
-+	u8 read_len = NVT_POINT_DATA_LEN + 1;
-+	int fingers = 0;
-+	int i;
-+	int ret;
++	int i, ret;
 +
-+	if (!READ_ONCE(ts->ready))
-+		return IRQ_HANDLED;
-+
-+	mutex_lock(&ts->lock);
-+
-+	if (ts->pen_support)
-+		read_len += NVT_PEN_DATA_LEN;
-+
-+	memset(point_data, 0, sizeof(point_data));
-+	ret = nvt_spi_read(ts, point_data, read_len);
-+	if (ret)
-+		goto out;
-+
-+	if (nvt_wdt_fw_recovery(point_data) || nvt_fw_recovery(point_data))
-+		goto out;
-+
-+	if (nvt_point_checksum(point_data, NVT_POINT_CHECKSUM_LEN))
-+		goto out;
-+
-+	for (i = 0; i < ts->max_touch_num; i++) {
-+		u32 pos = 1 + 6 * i;
-+		u8 id = point_data[pos] >> 3;
-+		u32 raw_x, raw_y, x, y, w, p;
-+
-+		if (!id || id > ts->max_touch_num)
-+			continue;
-+
-+		if ((point_data[pos] & 0x07) != 0x01 &&
-+		    (point_data[pos] & 0x07) != 0x02)
-+			continue;
-+
-+		/*
-+		 * yudi 固件的点数据为 16 位大端、单位为 0.1 像素：
-+		 *   raw_x = b1 << 8 | b2,  raw_y = b3 << 8 | b4
-+		 * 固件在 FW info 中给出的量程同样是 10 倍（28800x18000），
-+		 * 因此先按 10 倍量程校验，再缩放到像素，最后按传感器相对
-+		 * 面板旋转 90° 的事实做转置（见 nvt_rotate_xy）。
-+		 */
-+		raw_x = ((u32)point_data[pos + 1] << 8) | point_data[pos + 2];
-+		raw_y = ((u32)point_data[pos + 3] << 8) | point_data[pos + 4];
-+		if (raw_x > ts->abs_x_max * NVT_COORD_SCALE ||
-+		    raw_y > ts->abs_y_max * NVT_COORD_SCALE)
-+			continue;
-+
-+		raw_x /= NVT_COORD_SCALE;
-+		raw_y /= NVT_COORD_SCALE;
-+
-+		nvt_rotate_xy(ts, raw_x, raw_y, &x, &y);
-+
-+		if (ts->inverted_x)
-+			x = ts->abs_x_max - x;
-+		if (ts->inverted_y)
-+			y = ts->abs_y_max - y;
-+
-+		/*
-+		 * 16 位格式下点记录只有 6 字节，第 6 字节是压力低字节，
-+		 * 没有独立的接触面积字段；给出固定的小面积即可。
-+		 */
-+		w = 4;
-+		if (!w)
-+			w = 1;
-+
-+		if (i < 2) {
-+			p = (u32)point_data[pos + 5];
-+			p |= (u32)point_data[i + 63] << 8;
-+			if (p > NVT_MAX_PRESSURE)
-+				p = NVT_MAX_PRESSURE;
-+		} else {
-+			p = point_data[pos + 5];
-+		}
-+		if (!p)
-+			p = 1;
-+
-+		press_id[id - 1] = 1;
-+		input_mt_slot(ts->input, id - 1);
-+		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, true);
-+		input_report_abs(ts->input, ABS_MT_POSITION_X, x);
-+		input_report_abs(ts->input, ABS_MT_POSITION_Y, y);
-+		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, w);
-+		input_report_abs(ts->input, ABS_MT_PRESSURE, p);
-+		fingers++;
-+	}
-+
-+	for (i = 0; i < ts->max_touch_num; i++) {
-+		if (press_id[i])
-+			continue;
-+		input_mt_slot(ts->input, i);
-+		input_report_abs(ts->input, ABS_MT_TOUCH_MAJOR, 0);
-+		input_report_abs(ts->input, ABS_MT_PRESSURE, 0);
-+		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
-+	}
-+
-+	input_report_key(ts->input, BTN_TOUCH, fingers > 0);
-+	input_sync(ts->input);
-+
-+	if (ts->pen_support && read_len > NVT_POINT_DATA_LEN + 1)
-+		nvt_report_pen(ts, &point_data[NVT_POINT_DATA_LEN + 1]);
-+
-+out:
-+	mutex_unlock(&ts->lock);
-+	return IRQ_HANDLED;
-+}
-+
-+/*
-+ * Panel follower: the panel prepare() resets the shared TDDI die, so the RAM
-+ * firmware must be downloaded again before touch events can be reported.
-+ * drm_panel_follower is the current mainline replacement for the downstream
-+ * DRM panel notifier; when the DT node has no "panel" phandle the driver
-+ * simply initialises itself synchronously from probe().
-+ */
-+static void nvt_set_input_params(struct nvt_ts_data *ts);
-+
-+static void nvt_irq_enable(struct nvt_ts_data *ts)
-+{
-+	if (!ts->irq_enabled) {
-+		enable_irq(ts->irq);
-+		ts->irq_enabled = true;
-+	}
-+}
-+
-+static void nvt_irq_disable(struct nvt_ts_data *ts)
-+{
-+	if (ts->irq_enabled) {
-+		disable_irq(ts->irq);
-+		ts->irq_enabled = false;
-+	}
-+}
-+
-+static void nvt_fw_work(struct work_struct *work)
-+{	struct nvt_ts_data *ts = container_of(work, struct nvt_ts_data,
-+					      fw_work);
-+	int ret;
-+
-+	mutex_lock(&ts->lock);
-+	if (ts->stopping) {
-+		mutex_unlock(&ts->lock);
-+		return;
-+	}
-+
-+	if (!ts->ready) {
-+		nvt_eng_reset(ts);
-+		ret = nvt_check_chip_id(ts);
-+		if (ret)
-+			goto out;
-+
-+		ret = nvt_update_firmware(ts, ts->fw_name);
-+		if (ret)
-+			goto out;
-+
-+		nvt_check_fw_reset_state(ts, NVT_RESET_STATE_REK);
-+		nvt_get_fw_info(ts);
-+		nvt_set_input_params(ts);
-+		ts->ready = true;
-+	}
-+
-+out:
-+	mutex_unlock(&ts->lock);
-+	if (ts->ready)
-+		nvt_irq_enable(ts);
-+}
-+
-+static struct nvt_ts_data *nvt_panel_ts;
-+
-+/*
-+ * 供面板驱动在每次 prepare 之后调用：面板的 reset 序列会复位共用的 TDDI
-+ * die 并清掉触摸 MCU 的 RAM 固件，需要重新下发。面板驱动用 symbol_get()
-+ * 做软依赖，触摸模块未加载时不受影响。
-+ */
-+void nvt_touch_force_reinit(void)
-+{
-+	struct nvt_ts_data *ts = READ_ONCE(nvt_panel_ts);
-+
-+	if (!ts)
-+		return;
-+
-+	ts->ready = false;
-+	schedule_work(&ts->fw_work);
-+}
-+EXPORT_SYMBOL_GPL(nvt_touch_force_reinit);
-+
-+static int nvt_panel_prepared(struct drm_panel_follower *follower)
-+{
-+	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data,
-+					      panel_follower);
-+
-+	ts->stopping = false;
-+	schedule_work(&ts->fw_work);
-+	return 0;
-+}
-+
-+static int nvt_panel_unpreparing(struct drm_panel_follower *follower)
-+{
-+	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data,
-+					      panel_follower);
-+
-+	ts->stopping = true;
-+	ts->ready = false;
-+	nvt_irq_disable(ts);
-+	cancel_work_sync(&ts->fw_work);
-+	return 0;
-+}
-+
-+static const struct drm_panel_follower_funcs nvt_panel_follower_funcs = {
-+	.panel_prepared = nvt_panel_prepared,
-+	.panel_unpreparing = nvt_panel_unpreparing,
-+};
-+
-+/*
-+ * Input device setup and probe.
-+ */
-+static void nvt_set_input_params(struct nvt_ts_data *ts)
-+{
-+	struct input_dev *input = ts->input;
-+
-+	input_set_abs_params(input, ABS_MT_POSITION_X, 0, ts->abs_x_max, 0, 0);
-+	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, ts->abs_y_max, 0, 0);
-+	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
-+	input_set_abs_params(input, ABS_MT_PRESSURE, 0, NVT_MAX_PRESSURE, 0, 0);
-+}
-+
-+static int nvt_input_init(struct nvt_ts_data *ts)
-+{
-+	int ret;
-+
-+	ts->input = devm_input_allocate_device(&ts->spi->dev);
-+	if (!ts->input)
-+		return -ENOMEM;
-+
-+	ts->input->name = NVT_TS_NAME;
-+	ts->input->phys = "nt36532-spi/input0";
-+	ts->input->id.bustype = BUS_SPI;
-+
-+	set_bit(EV_SYN, ts->input->evbit);
-+	set_bit(EV_KEY, ts->input->evbit);
-+	set_bit(EV_ABS, ts->input->evbit);
-+	set_bit(BTN_TOUCH, ts->input->keybit);
-+	set_bit(INPUT_PROP_DIRECT, ts->input->propbit);
-+
-+	ret = input_mt_init_slots(ts->input, ts->max_touch_num, 0);
-+	if (ret)
-+		return ret;
-+
-+	nvt_set_input_params(ts);
-+
-+	ret = input_register_device(ts->input);
-+	if (ret)
-+		return ret;
-+
-+	if (!ts->pen_support)
++	if (priv->powered)
 +		return 0;
 +
-+	ts->pen_input = devm_input_allocate_device(&ts->spi->dev);
-+	if (!ts->pen_input)
-+		return -ENOMEM;
++	if (priv->vdd) {
++		ret = regulator_enable(priv->vdd);
++		if (ret)
++			return ret;
++	}
 +
-+	ts->pen_input->name = NVT_PEN_NAME;
-+	ts->pen_input->phys = "nt36532-spi/input1";
-+	ts->pen_input->id.bustype = BUS_SPI;
++	for (i = 0; i < priv->enable_gpio_cnt; i++)
++		gpiod_set_value_cansleep(priv->enable_gpio[i], 1);
 +
-+	set_bit(EV_SYN, ts->pen_input->evbit);
-+	set_bit(EV_KEY, ts->pen_input->evbit);
-+	set_bit(EV_ABS, ts->pen_input->evbit);
-+	set_bit(BTN_TOUCH, ts->pen_input->keybit);
-+	set_bit(BTN_TOOL_PEN, ts->pen_input->keybit);
-+	set_bit(BTN_STYLUS, ts->pen_input->keybit);
-+	set_bit(BTN_STYLUS2, ts->pen_input->keybit);
-+	set_bit(INPUT_PROP_DIRECT, ts->pen_input->propbit);
++	/* 使能后等待芯片内部上电 */
++	msleep(10);
++	priv->powered = true;
 +
-+	input_set_abs_params(ts->pen_input, ABS_X, 0, ts->abs_x_max - 1, 0, 0);
-+	input_set_abs_params(ts->pen_input, ABS_Y, 0, ts->abs_y_max - 1, 0, 0);
-+	/*
-+	 * libinput 要求 tablet 类设备（含笔）必须带 X/Y 分辨率，否则直接
-+	 * 丢弃："missing tablet capabilities: resolution"。单位是 units/mm，
-+	 * 这里输入设备输出的是像素，故用像素/毫米。
-+	 */
-+	input_abs_set_res(ts->pen_input, ABS_X,
-+			  ts->abs_x_max / NVT_PANEL_WIDTH_MM);
-+	input_abs_set_res(ts->pen_input, ABS_Y,
-+			  ts->abs_y_max / NVT_PANEL_HEIGHT_MM);
-+	input_set_abs_params(ts->pen_input, ABS_PRESSURE, 0,
-+			     NVT_PEN_PRESSURE_MAX, 0, 0);
-+	input_set_abs_params(ts->pen_input, ABS_DISTANCE, 0,
-+			     NVT_PEN_DISTANCE_MAX, 0, 0);
-+	input_set_abs_params(ts->pen_input, ABS_TILT_X, NVT_PEN_TILT_MIN,
-+			     NVT_PEN_TILT_MAX, 0, 0);
-+	input_set_abs_params(ts->pen_input, ABS_TILT_Y, NVT_PEN_TILT_MIN,
-+			     NVT_PEN_TILT_MAX, 0, 0);
-+
-+	return input_register_device(ts->pen_input);
++	return 0;
 +}
 +
-+static int nvt_parse_dt(struct nvt_ts_data *ts)
++/* 读取 orientation GPIO：高电平表示 CC2（flipped） */
++static enum typec_orientation ps5169_get_orientation(struct ps5169 *priv)
 +{
-+	struct device *dev = &ts->spi->dev;
-+	struct device_node *np = dev->of_node;
++	int val;
++
++	if (!priv->orientation_gpio)
++		return priv->orientation;
++
++	val = gpiod_get_value_cansleep(priv->orientation_gpio);
++	if (val < 0)
++		return priv->orientation;
++
++	return val ? TYPEC_ORIENTATION_REVERSE : TYPEC_ORIENTATION_NORMAL;
++}
++
++static int ps5169_config_eq(struct ps5169 *priv)
++{
++	unsigned int i;
 +	int ret;
 +
-+	ts->irq_gpio = of_get_named_gpio(np, "novatek,irq-gpio", 0);
-+	if (!gpio_is_valid(ts->irq_gpio)) {
-+		dev_err(dev, "invalid novatek,irq-gpio\n");
++	for (i = 0; i < ARRAY_SIZE(dp_eq); i++) {
++		if (i != priv->dp_eq)
++			continue;
++		ret = ps5169_write_bits(priv, PS5169_DP_EQ0_REG,
++					dp_eq[i].eq0, PS5169_DP_EQ0_MASK);
++		if (ret)
++			return ret;
++		ret = ps5169_write_bits(priv, PS5169_DP_EQ1_REG,
++					dp_eq[i].eq1, PS5169_DP_EQ1_MASK);
++		if (ret)
++			return ret;
++	}
++
++	ret = ps5169_write_bits(priv, PS5169_DP_GAIN_REG,
++				priv->dp_gain, PS5169_DP_GAIN_MASK);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(usb_rx_eq); i++) {
++		if (i != priv->usb_rx_eq)
++			continue;
++		ret = ps5169_write_bits(priv, PS5169_USB_RX_EQ0_REG,
++					usb_rx_eq[i].eq0, PS5169_USB_RX_EQ0_MASK);
++		if (ret)
++			return ret;
++		ret = ps5169_write_bits(priv, PS5169_USB_RX_EQ1_REG,
++					usb_rx_eq[i].eq1, PS5169_USB_RX_EQ1_MASK);
++		if (ret)
++			return ret;
++		ret = ps5169_write_bits(priv, PS5169_USB_RX_EQ2_REG,
++					usb_rx_eq[i].eq2, PS5169_USB_RX_EQ2_MASK);
++		if (ret)
++			return ret;
++		ret = ps5169_write_bits(priv, PS5169_USB_RX_EQ3_REG,
++					usb_rx_eq[i].eq3, PS5169_USB_RX_EQ3_MASK);
++		if (ret)
++			return ret;
++	}
++
++	ret = ps5169_write_bits(priv, PS5169_USB_RX_GAIN_REG,
++				priv->usb_rx_gain, PS5169_USB_RX_GAIN_MASK);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < ARRAY_SIZE(usb_tx_eq); i++) {
++		if (i != priv->usb_tx_eq)
++			continue;
++		ret = ps5169_write_bits(priv, PS5169_USB_TX_EQ0_REG,
++					usb_tx_eq[i].eq0, PS5169_USB_TX_EQ0_MASK);
++		if (ret)
++			return ret;
++		ret = ps5169_write_bits(priv, PS5169_USB_TX_EQ1_REG,
++					usb_tx_eq[i].eq1, PS5169_USB_TX_EQ1_MASK);
++		if (ret)
++			return ret;
++		ret = ps5169_write_bits(priv, PS5169_USB_TX_EQ2_REG,
++					usb_tx_eq[i].eq2, PS5169_USB_TX_EQ2_MASK);
++		if (ret)
++			return ret;
++	}
++
++	return ps5169_write_bits(priv, PS5169_USB_TX_GAIN_REG,
++				 priv->usb_tx_gain, PS5169_USB_TX_GAIN_MASK);
++}
++
++/*
++ * 芯片初始化：软复位 -> 自动省电 -> 关闭 U1 RX_Det -> 关闭 AUX -> EQ。
++ * vendor 的 config-seq 来自 DT，这里内置同芯片系列的默认序列。
++ */
++static int ps5169_chip_init(struct ps5169 *priv)
++{
++	int ret;
++
++	ret = regmap_write(priv->regmap, PS5169_RESET_REG, PS5169_RESET_BIT);
++	if (ret)
++		return ret;
++	msleep(10);
++	ret = regmap_write(priv->regmap, PS5169_RESET_REG, 0);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(priv->regmap, PS5169_CONFIG_REG, PS5169_PD_ACTIVE);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(priv->regmap, PS5169_U1_RXDET_REG,
++			   PS5169_U1_RXDET_VAL);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(priv->regmap, PS5169_AUX_REG,
++			   PS5169_AUX_DISABLE);
++	if (ret)
++		return ret;
++
++	return ps5169_config_eq(priv);
++}
++
++/* 只写模式寄存器，不做复位（用于 orientation 变化） */
++static int ps5169_write_mode(struct ps5169 *priv, enum ps5169_opmode opmode)
++{
++	unsigned int val = PS5169_PD_ACTIVE;
++	unsigned int mask = PS5169_PD_ACTIVE | PS5169_USB3_EN |
++			    PS5169_DP_EN | PS5169_FLIPPED;
++	enum typec_orientation orientation;
++	int ret;
++
++	orientation = ps5169_get_orientation(priv);
++	priv->orientation = orientation;
++
++	switch (opmode) {
++	case PS5169_OP_SAFE:
++		break;
++	case PS5169_OP_USB:
++		val |= PS5169_USB3_EN;
++		break;
++	case PS5169_OP_DP:
++		val |= PS5169_DP_EN;
++		break;
++	case PS5169_OP_USB_DP:
++		val |= PS5169_USB3_EN | PS5169_DP_EN;
++		break;
++	}
++
++	if (opmode != PS5169_OP_SAFE &&
++	    orientation == TYPEC_ORIENTATION_REVERSE)
++		val |= PS5169_FLIPPED;
++
++	ret = ps5169_write_bits(priv, PS5169_CONFIG_REG, val, mask);
++	if (ret)
++		return ret;
++
++	if (opmode == PS5169_OP_USB || opmode == PS5169_OP_USB_DP) {
++		ret = ps5169_write_bits(priv, PS5169_USB_RX1_LFPS_REG,
++					PS5169_USB_RX_LFPS_50OHM,
++					PS5169_USB_RX_LFPS_50OHM);
++		if (ret)
++			return ret;
++		ret = ps5169_write_bits(priv, PS5169_USB_RX2_LFPS_REG,
++					PS5169_USB_RX_LFPS_50OHM,
++					PS5169_USB_RX_LFPS_50OHM);
++		if (ret)
++			return ret;
++	} else {
++		ret = ps5169_write_bits(priv, PS5169_USB_RX1_LFPS_REG, 0,
++					PS5169_USB_RX_LFPS_50OHM);
++		if (ret)
++			return ret;
++		ret = ps5169_write_bits(priv, PS5169_USB_RX2_LFPS_REG, 0,
++					PS5169_USB_RX_LFPS_50OHM);
++		if (ret)
++			return ret;
++	}
++
++	if (opmode == PS5169_OP_DP || opmode == PS5169_OP_USB_DP) {
++		ret = regmap_write(priv->regmap, PS5169_AUX_REG, 0);
++		if (ret)
++			return ret;
++		ret = regmap_write(priv->regmap, PS5169_HPD_REG,
++				   PS5169_HPD_HIGH);
++		if (ret)
++			return ret;
++	} else {
++		ret = regmap_write(priv->regmap, PS5169_AUX_REG,
++				   PS5169_AUX_DISABLE);
++		if (ret)
++			return ret;
++		ret = regmap_write(priv->regmap, PS5169_HPD_REG, 0);
++		if (ret)
++			return ret;
++	}
++
++	priv->opmode = opmode;
++
++	return 0;
++}
++
++static int ps5169_mux_set(struct typec_mux_dev *mux,
++			  struct typec_mux_state *state)
++{
++	struct ps5169 *priv = typec_mux_get_drvdata(mux);
++	enum ps5169_opmode opmode;
++	bool reinit;
++	int ret;
++
++	if (state->mode >= TYPEC_STATE_MODAL &&
++	    (!state->alt || state->alt->svid != USB_TYPEC_DP_SID))
++		return -EINVAL;
++
++	switch (state->mode) {
++	case TYPEC_STATE_SAFE:
++		opmode = PS5169_OP_SAFE;
++		break;
++	case TYPEC_STATE_USB:
++		opmode = PS5169_OP_USB;
++		break;
++	case TYPEC_DP_STATE_C:
++	case TYPEC_DP_STATE_E:
++		opmode = PS5169_OP_DP;
++		break;
++	case TYPEC_DP_STATE_D:
++		opmode = PS5169_OP_USB_DP;
++		break;
++	default:
++		return -EOPNOTSUPP;
++	}
++
++	mutex_lock(&priv->lock);
++
++	/* 与 vendor 一致：每次进入 USB/DP 模式都重新初始化芯片 */
++	reinit = (opmode != PS5169_OP_SAFE) &&
++		 (priv->mode != state->mode || priv->opmode != opmode);
++
++	ret = ps5169_power_on(priv);
++	if (!ret && reinit)
++		ret = ps5169_chip_init(priv);
++	if (!ret)
++		ret = ps5169_write_mode(priv, opmode);
++	if (!ret)
++		priv->mode = state->mode;
++
++	mutex_unlock(&priv->lock);
++
++	return ret;
++}
++
++static int ps5169_switch_set(struct typec_switch_dev *sw,
++			     enum typec_orientation orientation)
++{
++	struct ps5169 *priv = typec_switch_get_drvdata(sw);
++	int ret = 0;
++
++	mutex_lock(&priv->lock);
++
++	if (priv->orientation != orientation) {
++		priv->orientation = orientation;
++		/* 已上电时立即按新极性重写配置，不复位芯片 */
++		if (priv->powered)
++			ret = ps5169_write_mode(priv, priv->opmode);
++	}
++
++	mutex_unlock(&priv->lock);
++
++	return ret;
++}
++
++static int ps5169_get_enable_gpios(struct ps5169 *priv)
++{
++	struct device *dev = priv->dev;
++	struct device_node *np = dev->of_node;
++	struct gpio_descs *descs;
++	int gpio, ret, i;
++
++	descs = devm_gpiod_get_array_optional(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(descs))
++		return dev_err_probe(dev, PTR_ERR(descs),
++				     "failed to get enable-gpios\n");
++
++	if (descs && descs->ndescs) {
++		priv->enable_gpio_cnt = min_t(int, descs->ndescs, 2);
++		for (i = 0; i < priv->enable_gpio_cnt; i++)
++			priv->enable_gpio[i] = descs->desc[i];
++		return 0;
++	}
++
++	/* 兼容 vendor 属性 mi,ps5169-enable = <&tlmm 58 0> */
++	if (!np || !of_find_property(np, "mi,ps5169-enable", NULL))
++		return 0;
++
++	gpio = of_get_named_gpio(np, "mi,ps5169-enable", 0);
++	if (gpio < 0) {
++		dev_warn(dev, "invalid mi,ps5169-enable: %d\n", gpio);
++		return 0;
++	}
++
++	ret = devm_gpio_request_one(dev, gpio, GPIOF_OUT_INIT_LOW,
++				    "ps5169-enable");
++	if (ret) {
++		dev_warn(dev, "failed to request enable gpio: %d\n", ret);
++		return 0;
++	}
++
++	priv->enable_gpio[0] = gpio_to_desc(gpio);
++	if (!priv->enable_gpio[0])
++		return -EINVAL;
++
++	priv->enable_gpio_cnt = 1;
++
++	return 0;
++}
++
++static void ps5169_get_orientation_gpio(struct ps5169 *priv)
++{
++	struct device *dev = priv->dev;
++	struct device_node *np = dev->of_node;
++	struct gpio_desc *desc;
++	int gpio, ret;
++
++	desc = devm_gpiod_get_optional(dev, "orientation", GPIOD_IN);
++	if (IS_ERR(desc)) {
++		dev_warn(dev, "failed to get orientation-gpios: %ld\n",
++			 PTR_ERR(desc));
++		desc = NULL;
++	}
++
++	if (!desc && np && of_find_property(np, "qcom,cc_orientatoin", NULL)) {
++		gpio = of_get_named_gpio(np, "qcom,cc_orientatoin", 0);
++		if (gpio < 0) {
++			dev_warn(dev, "invalid qcom,cc_orientatoin\n");
++			return;
++		}
++		ret = devm_gpio_request_one(dev, gpio, GPIOF_IN,
++					    "ps5169-orientation");
++		if (ret) {
++			dev_warn(dev, "failed to request orientation gpio\n");
++			return;
++		}
++		desc = gpio_to_desc(gpio);
++	}
++
++	priv->orientation_gpio = desc;
++}
++
++static int ps5169_read_chip_id(struct ps5169 *priv)
++{
++	u8 buf[2];
++	int ret;
++
++	ret = regmap_raw_read(priv->regmap, PS5169_CHIP_ID_REG, buf,
++			      sizeof(buf));
++	if (ret)
++		return ret;
++
++	return (buf[0] | (buf[1] << 8)) == PS5169_CHIP_ID ? 0 : -ENODEV;
++}
++
++static int ps5169_read_eq_property(struct ps5169 *priv, const char *name,
++				   u32 *val, u32 max, u32 default_val)
++{
++	int ret;
++
++	*val = default_val;
++	if (!device_property_present(priv->dev, name))
++		return 0;
++
++	ret = device_property_read_u32(priv->dev, name, val);
++	if (ret)
++		return ret;
++
++	if (*val > max) {
++		dev_err(priv->dev, "%s=%u exceeds max %u\n", name, *val, max);
 +		return -EINVAL;
 +	}
 +
-+	ret = of_property_read_u32(np, "novatek,swrst-n8-addr",
-+				   &ts->swrst_n8_addr);
-+	if (ret) {
-+		dev_err(dev, "missing novatek,swrst-n8-addr\n");
-+		return ret;
-+	}
-+
-+	ret = of_property_read_string(np, "firmware-name", &ts->fw_name);
-+	if (ret)
-+		dev_warn(dev, "no firmware-name, firmware download disabled\n");
-+
-+	ts->pen_support = of_property_read_bool(np, "novatek,pen-support");
-+	ts->wgp_stylus = of_property_read_bool(np, "novatek,wgp-stylus");
-+	ts->pen_scale = nvt_pen_scale > 0 ? nvt_pen_scale : NVT_COORD_SCALE;
-+	/*
-+	 * yudi 的 DTBO 带了 novatek,stylus-resol-double，但厂商 .ko 只把它
-+	 * 打成日志、笔量程仍按 10 倍设置；这里同样以 10 倍为准，必要时用
-+	 * 模块参数 pen_scale 覆盖。
-+	 */
-+	if (of_property_read_bool(np, "novatek,stylus-resol-double"))
-+		dev_info(dev, "stylus-resol-double in DT (pen_scale kept at %u)\n",
-+			 ts->pen_scale);
-+	/* yudi 的触摸 Y 轴与面板方向相反，按标准输入属性处理 */
-+	ts->inverted_x = of_property_read_bool(np, "touchscreen-inverted-x");
-+	ts->inverted_y = of_property_read_bool(np, "touchscreen-inverted-y");
-+
-+	dev_info(dev, "irq-gpio=%d swrst=0x%06x pen=%d pen_scale=%u\n",
-+		 ts->irq_gpio, ts->swrst_n8_addr, ts->pen_support,
-+		 ts->pen_scale);
 +	return 0;
 +}
 +
-+static int nvt_spi_probe(struct spi_device *spi)
++static int ps5169_probe(struct i2c_client *client)
 +{
-+	struct nvt_ts_data *ts;
++	struct device *dev = &client->dev;
++	struct typec_switch_desc sw_desc = { };
++	struct typec_mux_desc mux_desc = { };
++	struct ps5169 *priv;
 +	int ret;
 +
-+	ts = devm_kzalloc(&spi->dev, sizeof(*ts), GFP_KERNEL);
-+	if (!ts)
++	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
++	if (!priv)
 +		return -ENOMEM;
 +
-+	ts->spi = spi;
-+	ts->max_touch_num = NVT_MAX_FINGERS;
-+	ts->abs_x_max = NVT_DEFAULT_WIDTH;
-+	ts->abs_y_max = NVT_DEFAULT_HEIGHT;
-+	ts->pen_scale = NVT_COORD_SCALE;
-+	ts->mmap = &nvt_nt36532_cascade_map;
-+	spi_set_drvdata(spi, ts);
++	priv->dev = dev;
++	priv->client = client;
++	mutex_init(&priv->lock);
++	priv->mode = TYPEC_STATE_SAFE;
++	priv->orientation = TYPEC_ORIENTATION_NONE;
++	priv->opmode = PS5169_OP_SAFE;
 +
-+	/*
-+	 * txbuf 用于 SPI 写，固件下发时单帧可达 NVT_TRANSFER_LEN + 1 字节，
-+	 * 必须按厂商 NVT_SPI_XBUF_LEN（TRANSFER_LEN+1+DUMMY）分配，否则
-+	 * nvt_spi_raw_xfer() 里的 memcpy 会越界。
-+	 */
-+	ts->txbuf = devm_kzalloc(&spi->dev, NVT_TRANSFER_LEN + NVT_DUMMY_BYTES + 1,
-+				 GFP_KERNEL);
-+	ts->rxbuf = devm_kzalloc(&spi->dev, NVT_READ_LEN + NVT_DUMMY_BYTES,
-+				 GFP_KERNEL);
-+	ts->fwbuf = devm_kzalloc(&spi->dev, NVT_TRANSFER_LEN + 2, GFP_KERNEL);
-+	if (!ts->txbuf || !ts->rxbuf || !ts->fwbuf)
-+		return -ENOMEM;
++	i2c_set_clientdata(client, priv);
 +
-+	mutex_init(&ts->lock);
-+	mutex_init(&ts->buf_lock);
-+	INIT_WORK(&ts->fw_work, nvt_fw_work);
-+
-+	spi->bits_per_word = 8;
-+	spi->mode = SPI_MODE_0;
-+	ret = spi_setup(spi);
-+	if (ret) {
-+		dev_err(&spi->dev, "spi_setup failed: %d\n", ret);
-+		return ret;
++	priv->vdd = devm_regulator_get_optional(dev, "vdd");
++	if (IS_ERR(priv->vdd)) {
++		if (PTR_ERR(priv->vdd) != -ENODEV)
++			return dev_err_probe(dev, PTR_ERR(priv->vdd),
++					     "failed to get vdd supply\n");
++		priv->vdd = NULL;
 +	}
 +
-+	ret = nvt_parse_dt(ts);
++	ret = ps5169_get_enable_gpios(priv);
 +	if (ret)
 +		return ret;
 +
-+	ret = devm_gpio_request_one(&spi->dev, ts->irq_gpio, GPIOF_IN,
-+				    "nt36532-irq");
-+	if (ret) {
-+		dev_err(&spi->dev, "cannot request irq gpio: %d\n", ret);
++	ps5169_get_orientation_gpio(priv);
++
++	priv->regmap = devm_regmap_init_i2c(client, &ps5169_regmap_config);
++	if (IS_ERR(priv->regmap))
++		return dev_err_probe(dev, PTR_ERR(priv->regmap),
++				     "failed to init regmap\n");
++
++	ret = ps5169_read_eq_property(priv, "parade,dp-eq-level", &priv->dp_eq,
++				      ARRAY_SIZE(dp_eq) - 1,
++				      PS5169_DP_EQ_DEFAULT);
++	if (ret)
 +		return ret;
-+	}
 +
-+	ts->irq = gpio_to_irq(ts->irq_gpio);
-+	if (ts->irq < 0) {
-+		dev_err(&spi->dev, "cannot map irq gpio: %d\n", ts->irq);
-+		return ts->irq;
-+	}
-+
-+	ret = nvt_input_init(ts);
-+	if (ret) {
-+		dev_err(&spi->dev, "input init failed: %d\n", ret);
++	ret = ps5169_read_eq_property(priv, "parade,usb-tx-eq-level",
++				      &priv->usb_tx_eq,
++				      ARRAY_SIZE(usb_tx_eq) - 1,
++				      PS5169_USB_TX_EQ_DEFAULT);
++	if (ret)
 +		return ret;
-+	}
 +
-+	ret = devm_request_threaded_irq(&spi->dev, ts->irq, NULL,
-+					nvt_irq_thread,
-+					IRQF_ONESHOT | IRQF_NO_AUTOEN |
-+					IRQF_TRIGGER_RISING,
-+					NVT_NAME, ts);
-+	if (ret) {
-+		dev_err(&spi->dev, "request_threaded_irq failed: %d\n", ret);
++	ret = ps5169_read_eq_property(priv, "parade,usb-rx-eq-level",
++				      &priv->usb_rx_eq,
++				      ARRAY_SIZE(usb_rx_eq) - 1,
++				      PS5169_USB_RX_EQ_DEFAULT);
++	if (ret)
 +		return ret;
++
++	priv->dp_gain = PS5169_DP_GAIN_DEFAULT;
++	priv->usb_tx_gain = PS5169_USB_TX_GAIN_DEFAULT;
++	priv->usb_rx_gain = PS5169_USB_RX_GAIN_DEFAULT;
++
++	ret = ps5169_power_on(priv);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to power on\n");
++
++	ret = ps5169_read_chip_id(priv);
++	if (ret) {
++		dev_err_probe(dev, ret, "chip ID mismatch (reg 0x%02x)\n",
++			      PS5169_CHIP_ID_REG);
++		goto err_power_off;
 +	}
 +
-+	if (drm_is_panel_follower(&spi->dev)) {
-+		ts->panel_follower.funcs = &nvt_panel_follower_funcs;
-+		ret = drm_panel_add_follower(&spi->dev, &ts->panel_follower);
-+		if (ret) {
-+			dev_err(&spi->dev,
-+				"panel follower registration failed: %d\n", ret);
-+			return ret;
-+		}
-+		ts->follower_registered = true;
-+		dev_info(&spi->dev, "waiting for panel prepare to load firmware\n");
-+	} else {
-+		/* No panel phandle: initialise now, SD card style. */
-+		nvt_fw_work(&ts->fw_work);
-+		if (!ts->ready)
-+			dev_warn(&spi->dev, "touch controller not ready\n");
++	ret = ps5169_chip_init(priv);
++	if (ret) {
++		dev_err_probe(dev, ret, "chip init failed\n");
++		goto err_power_off;
 +	}
 +
-+	nvt_panel_ts = ts;
++	ret = ps5169_write_mode(priv, PS5169_OP_SAFE);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to set safe mode\n");
++		goto err_power_off;
++	}
++
++	sw_desc.drvdata = priv;
++	sw_desc.fwnode = dev_fwnode(dev);
++	sw_desc.set = ps5169_switch_set;
++
++	priv->sw = typec_switch_register(dev, &sw_desc);
++	if (IS_ERR(priv->sw)) {
++		ret = dev_err_probe(dev, PTR_ERR(priv->sw),
++				    "failed to register typec switch\n");
++		goto err_power_off;
++	}
++
++	mux_desc.drvdata = priv;
++	mux_desc.fwnode = dev_fwnode(dev);
++	mux_desc.set = ps5169_mux_set;
++
++	priv->mux = typec_mux_register(dev, &mux_desc);
++	if (IS_ERR(priv->mux)) {
++		ret = dev_err_probe(dev, PTR_ERR(priv->mux),
++				    "failed to register typec mux\n");
++		goto err_unregister_switch;
++	}
++
++	dev_info(dev, "PS5169 redriver registered\n");
++
++	return 0;
++
++err_unregister_switch:
++	typec_switch_unregister(priv->sw);
++err_power_off:
++	ps5169_power_off(priv);
++
++	return ret;
++}
++
++static void ps5169_remove(struct i2c_client *client)
++{
++	struct ps5169 *priv = i2c_get_clientdata(client);
++
++	typec_mux_unregister(priv->mux);
++	typec_switch_unregister(priv->sw);
++
++	mutex_lock(&priv->lock);
++	ps5169_power_off(priv);
++	mutex_unlock(&priv->lock);
++}
++
++static int ps5169_suspend(struct device *dev)
++{
++	struct ps5169 *priv = dev_get_drvdata(dev);
++
++	mutex_lock(&priv->lock);
++	ps5169_power_off(priv);
++	mutex_unlock(&priv->lock);
 +
 +	return 0;
 +}
 +
-+static void nvt_spi_remove(struct spi_device *spi)
++static int ps5169_resume(struct device *dev)
 +{
-+	struct nvt_ts_data *ts = spi_get_drvdata(spi);
++	struct ps5169 *priv = dev_get_drvdata(dev);
++	int ret;
 +
-+	ts->stopping = true;
-+	ts->ready = false;
-+	if (nvt_panel_ts == ts)
-+		nvt_panel_ts = NULL;
-+	nvt_irq_disable(ts);
-+	cancel_work_sync(&ts->fw_work);
++	mutex_lock(&priv->lock);
 +
-+	if (ts->follower_registered)
-+		drm_panel_remove_follower(&ts->panel_follower);
++	ret = ps5169_power_on(priv);
++	if (ret)
++		goto out;
++
++	ret = ps5169_chip_init(priv);
++	if (ret)
++		goto out;
++
++	ret = ps5169_write_mode(priv, priv->opmode);
++
++out:
++	mutex_unlock(&priv->lock);
++
++	return ret;
 +}
 +
-+static const struct of_device_id nvt_of_match[] = {
-+	{ .compatible = "novatek,NVT-ts-spi" },
++static const struct dev_pm_ops ps5169_pm_ops = {
++	SET_SYSTEM_SLEEP_PM_OPS(ps5169_suspend, ps5169_resume)
++};
++
++static const struct of_device_id ps5169_of_match[] = {
++	{ .compatible = "mi,ps5169" },
++	{ .compatible = "parade,ps5169" },
 +	{ }
 +};
-+MODULE_DEVICE_TABLE(of, nvt_of_match);
++MODULE_DEVICE_TABLE(of, ps5169_of_match);
 +
-+static const struct spi_device_id nvt_spi_id[] = {
-+	{ "NVT-ts-spi", 0 },
++static const struct i2c_device_id ps5169_i2c_id[] = {
++	{ "ps5169", 0 },
 +	{ }
 +};
-+MODULE_DEVICE_TABLE(spi, nvt_spi_id);
++MODULE_DEVICE_TABLE(i2c, ps5169_i2c_id);
 +
-+static struct spi_driver nvt_spi_driver = {
++static struct i2c_driver ps5169_driver = {
 +	.driver = {
-+		.name = NVT_NAME,
-+		.of_match_table = nvt_of_match,
++		.name = "ps5169",
++		.of_match_table = ps5169_of_match,
++		.pm = &ps5169_pm_ops,
 +	},
-+	.probe = nvt_spi_probe,
-+	.remove = nvt_spi_remove,
-+	.id_table = nvt_spi_id,
++	.probe = ps5169_probe,
++	.remove = ps5169_remove,
++	.id_table = ps5169_i2c_id,
 +};
-+module_spi_driver(nvt_spi_driver);
 +
-+MODULE_DESCRIPTION("Novatek NT36532 SPI touchscreen driver");
++module_i2c_driver(ps5169_driver);
++
++MODULE_DESCRIPTION("Parade PS5169 Type-C DP/USB3 redriver driver");
 +MODULE_LICENSE("GPL");
-diff --git a/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c b/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
-index 9c69c77d1..0adc2230e 100644
---- a/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
-+++ b/drivers/phy/qualcomm/phy-qcom-qmp-ufs.c
-@@ -2159,6 +2159,16 @@ static const struct of_device_id qmp_ufs_of_match_table[] = {
- 	}, {
- 		.compatible = "qcom,sm8475-qmp-ufs-phy",
- 		.data = &sm8475_ufsphy_cfg,
-+	}, {
-+		/*
-+		 * yudi (SM8475): the stock DT overlay names the UFS PHY
-+		 * "qcom,ufs-phy-qmp-v4-cape" (one vendor module is shared by the
-+		 * whole cape/SM8450-SM8475 platform family). The DT places it at
-+		 * 0x1d80000 with a 0x2000 window, which fits the SM8475 (v6)
-+		 * register layout; map it to that SoC's configuration.
-+		 */
-+		.compatible = "qcom,ufs-phy-qmp-v4-cape",
-+		.data = &sm8475_ufsphy_cfg,
- 	}, {
- 		.compatible = "qcom,sm8550-qmp-ufs-phy",
- 		.data = &sm8550_ufsphy_cfg,
-diff --git a/drivers/ufs/core/ufshcd.c b/drivers/ufs/core/ufshcd.c
-index efd7a811a..8a757502a 100644
---- a/drivers/ufs/core/ufshcd.c
-+++ b/drivers/ufs/core/ufshcd.c
-@@ -9493,35 +9493,49 @@ static int ufshcd_hba_init(struct ufs_hba *hba)
- 	 * of the initialization here.
- 	 */
- 	err = ufshcd_init_hba_vreg(hba);
--	if (err)
-+	if (err) {
-+		dev_err(hba->dev, "yudi-dbg: hba_init step=init_hba_vreg err=%d\n", err);
- 		goto out;
-+	}
+diff --git a/include/sound/cs35l41.h b/include/sound/cs35l41.h
+index 7542cabfa..5bf37397b 100644
+--- a/include/sound/cs35l41.h
++++ b/include/sound/cs35l41.h
+@@ -746,6 +746,11 @@
  
- 	err = ufshcd_setup_hba_vreg(hba, true);
--	if (err)
-+	if (err) {
-+		dev_err(hba->dev, "yudi-dbg: hba_init step=setup_hba_vreg err=%d\n", err);
- 		goto out;
-+	}
- 
- 	err = ufshcd_init_clocks(hba);
--	if (err)
-+	if (err) {
-+		dev_err(hba->dev, "yudi-dbg: hba_init step=init_clocks err=%d\n", err);
- 		goto out_disable_hba_vreg;
-+	}
- 
- 	if (hba->dev_ref_clk_freq == REF_CLK_FREQ_INVAL)
- 		hba->dev_ref_clk_freq = ufshcd_parse_ref_clk_property(hba);
- 
- 	err = ufshcd_setup_clocks(hba, true);
--	if (err)
-+	if (err) {
-+		dev_err(hba->dev, "yudi-dbg: hba_init step=setup_clocks err=%d\n", err);
- 		goto out_disable_hba_vreg;
-+	}
- 
- 	err = ufshcd_init_vreg(hba);
--	if (err)
-+	if (err) {
-+		dev_err(hba->dev, "yudi-dbg: hba_init step=init_vreg err=%d\n", err);
- 		goto out_disable_clks;
-+	}
- 
- 	err = ufshcd_setup_vreg(hba, true);
--	if (err)
-+	if (err) {
-+		dev_err(hba->dev, "yudi-dbg: hba_init step=setup_vreg err=%d\n", err);
- 		goto out_disable_clks;
-+	}
- 
- 	err = ufshcd_variant_hba_init(hba);
--	if (err)
-+	if (err) {
-+		dev_err(hba->dev, "yudi-dbg: hba_init step=variant err=%d\n", err);
- 		goto out_disable_vreg;
-+	}
- 
- 	ufs_debugfs_hba_init(hba);
- 	ufs_fault_inject_hba_init(hba);
-diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
-index 45be310a2..5b9d0387d 100644
---- a/drivers/ufs/host/ufs-qcom.c
-+++ b/drivers/ufs/host/ufs-qcom.c
-@@ -1286,6 +1286,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
- 	if (IS_ERR(host->core_reset)) {
- 		err = dev_err_probe(dev, PTR_ERR(host->core_reset),
- 				    "Failed to get reset control\n");
-+		dev_err(dev, "yudi-dbg: step=reset err=%d\n", err);
- 		goto out_variant_clear;
- 	}
- 
-@@ -1302,19 +1303,23 @@ static int ufs_qcom_init(struct ufs_hba *hba)
- 		host->generic_phy = devm_phy_get(dev, "ufsphy");
- 		if (IS_ERR(host->generic_phy)) {
- 			err = dev_err_probe(dev, PTR_ERR(host->generic_phy), "Failed to get PHY\n");
-+			dev_err(dev, "yudi-dbg: step=phy err=%d\n", err);
- 			goto out_variant_clear;
- 		}
- 	}
- 
- 	err = ufs_qcom_icc_init(host);
--	if (err)
-+	if (err) {
-+		dev_err(dev, "yudi-dbg: step=icc err=%d\n", err);
- 		goto out_variant_clear;
-+	}
- 
- 	host->device_reset = devm_gpiod_get_optional(dev, "reset",
- 						     GPIOD_OUT_HIGH);
- 	if (IS_ERR(host->device_reset)) {
- 		err = dev_err_probe(dev, PTR_ERR(host->device_reset),
- 				    "Failed to acquire device reset gpio\n");
-+		dev_err(dev, "yudi-dbg: step=gpio err=%d\n", err);
- 		goto out_variant_clear;
- 	}
- 
-@@ -1330,8 +1335,10 @@ static int ufs_qcom_init(struct ufs_hba *hba)
- 	}
- 
- 	err = ufs_qcom_init_lane_clks(host);
--	if (err)
-+	if (err) {
-+		dev_err(dev, "yudi-dbg: step=lane_clks err=%d\n", err);
- 		goto out_variant_clear;
-+	}
- 
- 	ufs_qcom_set_caps(hba);
- 	ufs_qcom_advertise_quirks(hba);
-diff --git a/drivers/video/backlight/ktz8866.c b/drivers/video/backlight/ktz8866.c
-index 3b22f6d16..2784d6e61 100644
---- a/drivers/video/backlight/ktz8866.c
-+++ b/drivers/video/backlight/ktz8866.c
-@@ -61,10 +61,18 @@ struct ktz8866 *ktz_b;
- static int ktz8866_write(struct ktz8866 *ktz, unsigned int reg,
- 			 unsigned int val)
- {
--	regmap_write(ktz->regmap, reg, val);
-+	int ret;
- 
--	if (ktz_b)
--		regmap_write(ktz_b->regmap, reg, val);
-+	ret = regmap_write(ktz->regmap, reg, val);
-+	if (ret)
-+		dev_err(&ktz->client->dev, "write reg 0x%02x failed: %d\n", reg, ret);
-+
-+	if (ktz_b) {
-+		ret = regmap_write(ktz_b->regmap, reg, val);
-+		if (ret)
-+			dev_err(&ktz_b->client->dev, "write reg 0x%02x failed: %d\n",
-+				reg, ret);
-+	}
- 
- 	return 0;
- }
-@@ -72,10 +80,18 @@ static int ktz8866_write(struct ktz8866 *ktz, unsigned int reg,
- static int ktz8866_update_bits(struct ktz8866 *ktz, unsigned int reg,
- 			       unsigned int mask, unsigned int val)
- {
--	regmap_update_bits(ktz->regmap, reg, mask, val);
-+	int ret;
-+
-+	ret = regmap_update_bits(ktz->regmap, reg, mask, val);
-+	if (ret)
-+		dev_err(&ktz->client->dev, "update reg 0x%02x failed: %d\n", reg, ret);
- 
--	if (ktz_b)
--		regmap_update_bits(ktz_b->regmap, reg, mask, val);
-+	if (ktz_b) {
-+		ret = regmap_update_bits(ktz_b->regmap, reg, mask, val);
-+		if (ret)
-+			dev_err(&ktz_b->client->dev, "update reg 0x%02x failed: %d\n",
-+				reg, ret);
-+	}
- 
- 	return 0;
- }
-@@ -134,6 +150,14 @@ static void ktz8866_init(struct ktz8866 *ktz)
- 
- 	if (of_property_read_bool(ktz->client->dev.of_node, "kinetic,enable-lcd-bias"))
- 		ktz8866_write(ktz, LCD_BIAS_CFG1, LCD_BIAS_EN);
-+
-+	/*
-+	 * 清 BL_CFG1 bit0（PWM_EN）。KTZ8866 数据手册：0x02[0]=PWM_EN，
-+	 * 复位默认 0xFA（bit0=0）。yudi 上 ABL 遗留 BL_CFG1=0x53，bit0=1，
-+	 * 即启用了 PWM 调光，而本平台 PWM 引脚无输入，背光无输出。
-+	 * 其余位保持不变（OVP/频率/电流沿用 bootloader 适配值）。
-+	 */
-+	ktz8866_update_bits(ktz, BL_CFG1, BIT(0), 0);
- }
- 
- static int ktz8866_probe(struct i2c_client *client)
-@@ -142,6 +166,7 @@ static int ktz8866_probe(struct i2c_client *client)
- 	struct backlight_device *backlight_dev;
- 	struct backlight_properties props;
- 	struct ktz8866 *ktz;
-+	unsigned int devid;
- 	int ret = 0;
- 
- 	if (id->driver_data == 1 && !ktz_b)
-@@ -156,11 +181,22 @@ static int ktz8866_probe(struct i2c_client *client)
- 	if (IS_ERR(ktz->regmap))
- 		return dev_err_probe(&client->dev, PTR_ERR(ktz->regmap), "failed to init regmap\n");
- 
--	ret = devm_regulator_get_enable(&client->dev, "vddpos");
-+	/* 诊断：读 DEVICE_ID 确认 i2c 通信正常（厂商芯片固定值 0x0c）。 */
-+	ret = regmap_read(ktz->regmap, DEVICE_ID, &devid);
- 	if (ret)
-+		dev_err(&client->dev, "read device id failed: %d\n", ret);
-+	else
-+		dev_info(&client->dev, "device id 0x%02x\n", devid);
-+
-+	/*
-+	 * yudi 厂商设备树未提供 vddpos/vddneg（芯片由常开轨供电），
-+	 * 因此这两路按可选电源处理。
-+	 */
-+	ret = devm_regulator_get_enable_optional(&client->dev, "vddpos");
-+	if (ret && ret != -ENODEV)
- 		return dev_err_probe(&client->dev, ret, "get regulator vddpos failed\n");
--	ret = devm_regulator_get_enable(&client->dev, "vddneg");
--	if (ret)
-+	ret = devm_regulator_get_enable_optional(&client->dev, "vddneg");
-+	if (ret && ret != -ENODEV)
- 		return dev_err_probe(&client->dev, ret, "get regulator vddneg failed\n");
- 
- 	if (id->driver_data == 2) {
-@@ -172,6 +208,41 @@ static int ktz8866_probe(struct i2c_client *client)
- 	if (IS_ERR(ktz->enable_gpio))
- 		return PTR_ERR(ktz->enable_gpio);
- 
-+	/*
-+	 * yudi 厂商 DT 使用 hwen/enn/enp/panelid 四个 GPIO（tlmm 6/53/66/75），
-+	 * 其中 hwen 作芯片硬件使能；enn/enp 为使能电荷泵，这里一并拉高。
-+	 */
-+	if (!ktz->enable_gpio) {
-+		ktz->enable_gpio = devm_gpiod_get_optional(&client->dev, "hwen",
-+							   GPIOD_OUT_HIGH);
-+		if (IS_ERR(ktz->enable_gpio))
-+			return dev_err_probe(&client->dev, PTR_ERR(ktz->enable_gpio),
-+					     "get hwen gpio failed\n");
-+	}
-+	for (const char *name = "enn"; name; name = NULL) {
-+		struct gpio_desc *g = devm_gpiod_get_optional(&client->dev, name,
-+							      GPIOD_OUT_HIGH);
-+		if (IS_ERR(g))
-+			return dev_err_probe(&client->dev, PTR_ERR(g),
-+					     "get %s gpio failed\n", name);
-+	}
-+	{
-+		struct gpio_desc *enp = devm_gpiod_get_optional(&client->dev, "enp",
-+								GPIOD_OUT_HIGH);
-+		struct gpio_desc *panelid;
-+
-+		if (IS_ERR(enp))
-+			return dev_err_probe(&client->dev, PTR_ERR(enp),
-+					     "get enp gpio failed\n");
-+		panelid = devm_gpiod_get_optional(&client->dev, "panelid", GPIOD_IN);
-+		if (IS_ERR(panelid))
-+			return dev_err_probe(&client->dev, PTR_ERR(panelid),
-+					     "get panelid gpio failed\n");
-+		if (panelid)
-+			dev_info(&client->dev, "panelid=%d\n",
-+				 gpiod_get_value_cansleep(panelid));
-+	}
-+
- 	memset(&props, 0, sizeof(props));
- 	props.type = BACKLIGHT_RAW;
- 	props.max_brightness = MAX_BRIGHTNESS;
-@@ -189,6 +260,24 @@ static int ktz8866_probe(struct i2c_client *client)
- 	i2c_set_clientdata(client, backlight_dev);
- 	backlight_update_status(backlight_dev);
- 
-+	/* 诊断：读回关键寄存器，确认写入生效并检查 FLAG 故障位。 */
-+	{
-+		static const unsigned int dbg_regs[] = {
-+			DEVICE_ID, BL_CFG1, BL_CFG2, BL_BRT_LSB, BL_BRT_MSB,
-+			BL_EN, LCD_BIAS_CFG1, LCD_BIAS_CFG2, LCD_BIAS_CFG3,
-+			LCD_BOOST_CFG, OUTP_CFG, OUTN_CFG, FLAG,
-+			PWM2DIG_LSBs, PWM2DIG_MSBs, BL_DIMMING,
-+		};
-+		unsigned int i, v;
-+
-+		for (i = 0; i < ARRAY_SIZE(dbg_regs); i++) {
-+			if (regmap_read(ktz->regmap, dbg_regs[i], &v))
-+				continue;
-+			dev_info(&client->dev, "dbg reg 0x%02x = 0x%02x\n",
-+				 dbg_regs[i], v);
-+		}
-+	}
-+
- end:
- 	return 0;
- }
-@@ -212,6 +301,9 @@ static const struct of_device_id ktz8866_match_table[] = {
- 	{ .compatible = "kinetic,ktz8866", },
- 	{ .compatible = "kinetic,ktz8866a", },
- 	{ .compatible = "kinetic,ktz8866b", },
-+	/* yudi 厂商 DTS 使用 ktz, 前缀（/soc/i2c@984000/ktz8866@11 等） */
-+	{ .compatible = "ktz,ktz8866", },
-+	{ .compatible = "ktz,ktz8866b", },
+ #define CS35L41_CHIP_ID			0x35a40
+ #define CS35L41R_CHIP_ID		0x35b40
++/*
++ * CS35L43：Xiaomi Pad 6 Max 14 (yudi) 上的实测 DEVID（REVID 0xA1）。
++ * 与原厂 DT 的 compatible = "cirrus,cs35l43" 对应，寄存器族与 CS35L41 相同。
++ */
++#define CS35L43_CHIP_ID			0x35a42
+ #define CS35L41_MTLREVID_MASK		0x0F
+ #define CS35L41_REVID_A0		0xA0
+ #define CS35L41_REVID_B0		0xB0
+diff --git a/sound/soc/codecs/cs35l41-i2c.c b/sound/soc/codecs/cs35l41-i2c.c
+index 34097996b..4544d2357 100644
+--- a/sound/soc/codecs/cs35l41-i2c.c
++++ b/sound/soc/codecs/cs35l41-i2c.c
+@@ -64,6 +64,7 @@ static void cs35l41_i2c_remove(struct i2c_client *client)
+ static const struct of_device_id cs35l41_of_match[] = {
+ 	{ .compatible = "cirrus,cs35l40" },
+ 	{ .compatible = "cirrus,cs35l41" },
++	{ .compatible = "cirrus,cs35l43" },
  	{},
  };
- MODULE_DEVICE_TABLE(of, ktz8866_match_table);
+ MODULE_DEVICE_TABLE(of, cs35l41_of_match);
+diff --git a/sound/soc/codecs/cs35l41-lib.c b/sound/soc/codecs/cs35l41-lib.c
+index 1702f2604..c05e0efa4 100644
+--- a/sound/soc/codecs/cs35l41-lib.c
++++ b/sound/soc/codecs/cs35l41-lib.c
+@@ -897,6 +897,12 @@ int cs35l41_otp_unpack(struct device *dev, struct regmap *regmap)
+ EXPORT_SYMBOL_GPL(cs35l41_otp_unpack);
+ 
+ /* Must be called with the TEST_KEY unlocked */
++/* CS35L43（yudi）：原厂 cs35l43_dlkm.ko 中仅此两条 errata 写入 */
++static const struct reg_sequence cs35l43_reva1_errata_patch[] = {
++	{ 0x00007404, 0x11330000 },
++	{ 0x00003850, 0x50000802 },
++};
++
+ int cs35l41_register_errata_patch(struct device *dev, struct regmap *reg, unsigned int reg_revid)
+ {
+ 	char *rev;
+@@ -918,6 +924,12 @@ int cs35l41_register_errata_patch(struct device *dev, struct regmap *reg, unsign
+ 					    ARRAY_SIZE(cs35l41_revb2_errata_patch));
+ 		rev = "B2";
+ 		break;
++	case 0xA1:
++		/* CS35L43（yudi）：序列取自原厂 cs35l43_dlkm.ko 的 .data 表 */
++		ret = regmap_register_patch(reg, cs35l43_reva1_errata_patch,
++					    ARRAY_SIZE(cs35l43_reva1_errata_patch));
++		rev = "CS35L43 A1";
++		break;
+ 	default:
+ 		ret = -EINVAL;
+ 		rev = "XX";
+@@ -991,6 +1003,12 @@ static int cs35l41_boost_config(struct device *dev, struct regmap *regmap, int b
+ 	unsigned char bst_lbst_val, bst_cbst_range, bst_ipk_scaled;
+ 	int ret;
+ 
++	/* 临时：DT 未提供时使用 Cirrus 参考设计值，待硬件确认后改回 DTS 配置 */
++	if (boost_ind < 0)
++		boost_ind = 1000;
++	if (boost_cap < 0)
++		boost_cap = 15;
++
+ 	switch (boost_ind) {
+ 	case 1000:	/* 1.0 uH */
+ 		bst_lbst_val = 0;
+diff --git a/sound/soc/codecs/cs35l41.c b/sound/soc/codecs/cs35l41.c
+index 96de27113..1fac4f1a4 100644
+--- a/sound/soc/codecs/cs35l41.c
++++ b/sound/soc/codecs/cs35l41.c
+@@ -524,6 +524,36 @@ static const struct reg_sequence cs35l41_pdn_patch[] = {
+ 	{ CS35L41_TEST_KEY_CTL, 0x00000033 },
+ };
+ 
++static void cs35l41_pcm_src_work(struct work_struct *work)
++{
++	struct cs35l41_private *cs35l41 =
++		container_of(work, struct cs35l41_private, pcm_src_work.work);
++	const char *prefix = NULL;
++	/* RX1 = slot 0 (front left), RX2 = slot 1: chip default 0x00000100 */
++	unsigned int rx_slot = 0x00000100;
++	int ret;
++
++	device_property_read_string(cs35l41->dev, "sound-name-prefix", &prefix);
++
++	/* Right-hand amps take TDM slot 1 so stereo and channel tests work. */
++	if (prefix && strlen(prefix) > 1 && prefix[1] == 'R')
++		rx_slot = 0x00000101;
++
++	ret = regmap_write(cs35l41->regmap, CS35L41_SP_FRAME_RX_SLOT, rx_slot);
++	if (ret)
++		dev_warn(cs35l41->dev, "failed to set RX slot: %d\n", ret);
++
++	/*
++	 * Use regmap_write(), not regmap_update_bits(): the register is not
++	 * volatile and its cached default (0x08) makes update_bits skip the
++	 * write, while the chip actually comes up with 0x36 (DSP input).
++	 */
++	ret = regmap_write(cs35l41->regmap, CS35L41_DAC_PCM1_SRC,
++			   CS35L41_INPUT_SRC_ASPRX1);
++	if (ret)
++		dev_warn(cs35l41->dev, "failed to select ASPRX1: %d\n", ret);
++}
++
+ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
+ 				  struct snd_kcontrol *kcontrol, int event)
+ {
+@@ -531,24 +561,35 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
+ 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(component);
+ 	bool post_pmu = component->card &&
+ 		!strcmp(component->card->name, "Xiaomi-Pad-6-Pro");
++	/*
++	 * yudi 的 CS35L43 与 CS35L41 寄存器族类似，但不使用主线驱动的
++	 * PUP_DONE/PDN_DONE 轮询（实测会 100ms 超时并返回 -110）。
++	 * 原厂 cs35l43_dlkm 的 POST_PMU/POST_PMD 只写 GLOBAL_EN 并延时，
++	 * 不做状态轮询，因此在 yudi 上采用同样的时序。
++	 */
++	bool yudi = component->card &&
++		!strcmp(component->card->name, "Xiaomi-Pad-6-Max");
++	bool late_pmu = post_pmu || yudi;
+ 	unsigned int source;
+ 	int ret = 0;
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
+-		if (post_pmu)
++		if (late_pmu)
+ 			break;
+ 		goto enable_sync;
+ 	case SND_SOC_DAPM_POST_PMU:
+-		if (!post_pmu)
++		if (!late_pmu)
+ 			break;
+-		ret = regmap_read(cs35l41->regmap, CS35L41_DAC_PCM1_SRC, &source);
+-		if (ret || !READ_ONCE(cs35l41->liuqin_calibration_loaded) ||
+-		    (source & CS35L41_ASP_SOURCE_MASK) != CS35L41_INPUT_DSP_TX1) {
+-			regmap_update_bits(cs35l41->regmap, CS35L41_AMP_DIG_VOL_CTRL,
+-					   CS35L41_AMP_PCM_VOL_MASK,
+-					   CS35L41_AMP_PCM_VOL_MUTE << CS35L41_AMP_PCM_VOL_SHIFT);
+-			return ret ? ret : -EACCES;
++		if (post_pmu) {
++			ret = regmap_read(cs35l41->regmap, CS35L41_DAC_PCM1_SRC, &source);
++			if (ret || !READ_ONCE(cs35l41->liuqin_calibration_loaded) ||
++			    (source & CS35L41_ASP_SOURCE_MASK) != CS35L41_INPUT_DSP_TX1) {
++				regmap_update_bits(cs35l41->regmap, CS35L41_AMP_DIG_VOL_CTRL,
++						   CS35L41_AMP_PCM_VOL_MASK,
++						   CS35L41_AMP_PCM_VOL_MUTE << CS35L41_AMP_PCM_VOL_SHIFT);
++				return ret ? ret : -EACCES;
++			}
+ 		}
+ 		regmap_multi_reg_write_bypassed(cs35l41->regmap,
+ 						cs35l41_pup_patch,
+@@ -556,8 +597,18 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
+ 		ret = regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL1,
+ 					 CS35L41_GLOBAL_EN_MASK,
+ 					 1 << CS35L41_GLOBAL_EN_SHIFT);
+-		if (!ret)
++		if (!ret) {
+ 			usleep_range(1000, 1100);
++			/*
++			 * CS35L43 re-initialises its register defaults shortly
++			 * after GLOBAL_EN, so programming DAC_PCM1_SRC right now
++			 * is overwritten.  Schedule the ASPRX1 selection once the
++			 * power-up sequence has settled.
++			 */
++			if (yudi)
++				schedule_delayed_work(&cs35l41->pcm_src_work,
++						      msecs_to_jiffies(250));
++		}
+ 		break;
+ enable_sync:
+ 		regmap_multi_reg_write_bypassed(cs35l41->regmap,
+@@ -568,8 +619,17 @@ static int cs35l41_main_amp_event(struct snd_soc_dapm_widget *w,
+ 					    1, &cs35l41->dsp.cs_dsp);
+ 		break;
+ 	case SND_SOC_DAPM_POST_PMD:
+-		ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap, cs35l41->hw_cfg.bst_type,
+-					    0, &cs35l41->dsp.cs_dsp);
++		if (yudi) {
++			usleep_range(1000, 1100);
++			ret = regmap_update_bits(cs35l41->regmap, CS35L41_PWR_CTRL1,
++						 CS35L41_GLOBAL_EN_MASK, 0);
++			if (ret)
++				break;
++		} else {
++			ret = cs35l41_global_enable(cs35l41->dev, cs35l41->regmap,
++						    cs35l41->hw_cfg.bst_type, 0,
++						    &cs35l41->dsp.cs_dsp);
++		}
+ 
+ 		regmap_multi_reg_write_bypassed(cs35l41->regmap,
+ 						cs35l41_pdn_patch,
+@@ -820,8 +880,19 @@ static int cs35l41_pcm_hw_params(struct snd_pcm_substream *substream,
+ 
+ 	asp_wl = params_width(params);
+ 	asp_width = asp_wl;
+-	if (!strcmp(dai->component->card->name, "Xiaomi-Pad-6-Pro"))
++	/*
++	 * TDM (4 slots x 32 bit): the ASP receiver has to be programmed with the
++	 * physical slot width, not the sample width.  With 24-bit words the amp
++	 * samples the wrong bit positions and the output stays silent.
++	 * Applies to the Xiaomi SM8475 tablets with TDM speaker amps.
++	 */
++	if (!strcmp(dai->component->card->name, "Xiaomi-Pad-6-Max")) {
++		/* 4x32 TDM: slot width and word length are both 32 */
++		asp_wl = params_physical_width(params);
++		asp_width = asp_wl;
++	} else if (!strcmp(dai->component->card->name, "Xiaomi-Pad-6-Pro")) {
+ 		asp_width = params_physical_width(params);
++	}
+ 
+ 	regmap_update_bits(cs35l41->regmap, CS35L41_GLOBAL_CLK_CTRL,
+ 			   CS35L41_GLOBAL_FS_MASK,
+@@ -981,6 +1052,8 @@ static int cs35l41_component_probe(struct snd_soc_component *component)
+ 	struct snd_soc_dapm_context *dapm = snd_soc_component_get_dapm(component);
+ 	int ret;
+ 
++	INIT_DELAYED_WORK(&cs35l41->pcm_src_work, cs35l41_pcm_src_work);
++
+ 	if (cs35l41->hw_cfg.bst_type == CS35L41_EXT_BOOST) {
+ 		ret = snd_soc_dapm_new_controls(dapm, cs35l41_ext_bst_widget,
+ 						ARRAY_SIZE(cs35l41_ext_bst_widget));
+@@ -1000,6 +1073,7 @@ static void cs35l41_component_remove(struct snd_soc_component *component)
+ {
+ 	struct cs35l41_private *cs35l41 = snd_soc_component_get_drvdata(component);
+ 
++	cancel_delayed_work_sync(&cs35l41->pcm_src_work);
+ 	wm_adsp2_component_remove(&cs35l41->dsp, component);
+ }
+ 
+@@ -1261,7 +1335,11 @@ static int cs35l41_dsp_init(struct cs35l41_private *cs35l41)
+ 	int ret;
+ 
+ 	dsp = &cs35l41->dsp;
+-	dsp->part = "cs35l41";
++	/*
++	 * CS35L43 的 DSP 固件命名空间是 cs35l43-dsp1-spk-prot.wmfw；
++	 * 若仍用 cs35l41 会去请求 cs35l41-dsp1-spk-prot.wmfw，固件不匹配。
++	 */
++	dsp->part = (cs35l41->chip_id == CS35L43_CHIP_ID) ? "cs35l43" : "cs35l41";
+ 	dsp->fw = 9; /* 9 is WM_ADSP_FW_SPK_PROT in wm_adsp.c */
+ 	dsp->pre_run = cs35l41_liuqin_pre_run;
+ 	dsp->post_run = cs35l41_liuqin_post_run;
+@@ -1369,6 +1447,7 @@ static int cs35l41_acpi_get_name(struct cs35l41_private *cs35l41)
+ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *hw_cfg)
+ {
+ 	u32 regid, reg_revid, i, mtl_revid, int_status, chipid_match;
++	u32 early_id = 0;
+ 	int irq_pol = 0;
+ 	int ret;
+ 
+@@ -1417,13 +1496,30 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
+ 
+ 	usleep_range(2000, 2100);
+ 
+-	ret = regmap_read_poll_timeout(cs35l41->regmap, CS35L41_IRQ1_STATUS4,
+-				       int_status, int_status & CS35L41_OTP_BOOT_DONE,
+-				       1000, 100000);
+-	if (ret) {
+-		dev_err_probe(cs35l41->dev, ret,
+-			      "Failed waiting for OTP_BOOT_DONE\n");
+-		goto err;
++	if (regmap_read(cs35l41->regmap, CS35L41_DEVID, &early_id) == 0 &&
++	    early_id == CS35L43_CHIP_ID) {
++		/*
++		 * 原厂 cs35l43_dlkm.ko 反汇编确认：模块内没有任何对
++		 * IRQ1_STATUS4(0x1001C) 的访问，即 CS35L43 不使用
++		 * OTP_BOOT_DONE 这一就绪标志，跳过该等待。
++		 */
++		dev_info(cs35l41->dev, "CS35L43: skip OTP_BOOT_DONE wait\n");
++	} else {
++		ret = regmap_read_poll_timeout(cs35l41->regmap, CS35L41_IRQ1_STATUS4,
++					       int_status,
++					       int_status & CS35L41_OTP_BOOT_DONE,
++					       1000, 2000000);
++		if (ret) {
++			unsigned int s3 = 0, s4 = 0;
++
++			/* CS35L43 排查：打印原始状态寄存器，确认 OTP_BOOT_DONE 位位置 */
++			regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS4, &s4);
++			regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS3, &s3);
++			dev_err_probe(cs35l41->dev, ret,
++				      "Failed waiting for OTP_BOOT_DONE (S3=%#x S4=%#x)\n",
++				      s3, s4);
++			goto err;
++		}
+ 	}
+ 
+ 	regmap_read(cs35l41->regmap, CS35L41_IRQ1_STATUS3, &int_status);
+@@ -1446,12 +1542,20 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
+ 	}
+ 
+ 	mtl_revid = reg_revid & CS35L41_MTLREVID_MASK;
++	cs35l41->chip_id = regid;
+ 
+ 	/* CS35L41 will have even MTLREVID
+ 	 * CS35L41R will have odd MTLREVID
+ 	 */
+ 	chipid_match = (mtl_revid % 2) ? CS35L41R_CHIP_ID : CS35L41_CHIP_ID;
+-	if (regid != chipid_match) {
++	if (regid == CS35L43_CHIP_ID) {
++		/*
++		 * CS35L43（yudi 实测 DEVID 0x35A42 / REVID 0xA1）与 CS35L41
++		 * 共用寄存器族，但没有对应的主线 errata 表，跳过该步骤。
++		 */
++		dev_info(cs35l41->dev, "CS35L43 detected (REVID 0x%X)\n",
++			 reg_revid);
++	} else if (regid != chipid_match) {
+ 		dev_err(cs35l41->dev, "CS35L41 Device ID (%X). Expected ID %X\n",
+ 			regid, chipid_match);
+ 		ret = -ENODEV;
+@@ -1460,7 +1564,8 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
+ 
+ 	cs35l41_test_key_unlock(cs35l41->dev, cs35l41->regmap);
+ 
+-	ret = cs35l41_register_errata_patch(cs35l41->dev, cs35l41->regmap, reg_revid);
++	ret = cs35l41_register_errata_patch(cs35l41->dev, cs35l41->regmap,
++					    reg_revid);
+ 	if (ret)
+ 		goto err;
+ 
+@@ -1477,6 +1582,19 @@ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *
+ 	/* Set interrupt masks for critical errors */
+ 	regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1,
+ 		     CS35L41_INT1_MASK_DEFAULT);
++	/*
++	 * CS35L43: the mainline CS35L41 status-bit layout does not match this
++	 * part.  It reports bogus amp-short/over-temperature conditions and
++	 * keeps INTB asserted, which storms the shared I2C bus and eventually
++	 * deadlocks it.  Mask all interrupt sources until the L43 status
++	 * decoding is implemented.
++	 */
++	if (cs35l41->chip_id == CS35L43_CHIP_ID) {
++		regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK1, 0xFFFFFFFF);
++		regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK2, 0xFFFFFFFF);
++		regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK3, 0xFFFFFFFF);
++		regmap_write(cs35l41->regmap, CS35L41_IRQ1_MASK4, 0xFFFFFFFF);
++	}
+ 	if (cs35l41->hw_cfg.bst_type == CS35L41_SHD_BOOST_PASS ||
+ 	    cs35l41->hw_cfg.bst_type == CS35L41_SHD_BOOST_ACTV)
+ 		regmap_update_bits(cs35l41->regmap, CS35L41_IRQ1_MASK3, CS35L41_INT3_PLL_LOCK_MASK,
+@@ -1658,3 +1776,5 @@ EXPORT_GPL_DEV_PM_OPS(cs35l41_pm_ops) = {
+ MODULE_DESCRIPTION("ASoC CS35L41 driver");
+ MODULE_AUTHOR("David Rhodes, Cirrus Logic Inc, <david.rhodes@cirrus.com>");
+ MODULE_LICENSE("GPL");
++
++MODULE_IMPORT_NS("FW_CS_DSP");
+diff --git a/sound/soc/codecs/cs35l41.h b/sound/soc/codecs/cs35l41.h
+index 7e9d14521..0bed162a1 100644
+--- a/sound/soc/codecs/cs35l41.h
++++ b/sound/soc/codecs/cs35l41.h
+@@ -35,6 +35,8 @@ struct cs35l41_private {
+ 	struct gpio_desc *reset_gpio;
+ 	bool liuqin_calibration_loaded;
+ 	u32 liuqin_calr;
++	u32 chip_id;
++	struct delayed_work pcm_src_work;
+ };
+ 
+ int cs35l41_probe(struct cs35l41_private *cs35l41, const struct cs35l41_hw_cfg *hw_cfg);
+diff --git a/sound/soc/qcom/qdsp6/audioreach.c b/sound/soc/qcom/qdsp6/audioreach.c
+index 9f5de6d57..611f93c97 100644
+--- a/sound/soc/qcom/qdsp6/audioreach.c
++++ b/sound/soc/qcom/qdsp6/audioreach.c
+@@ -1104,8 +1104,8 @@ static int audioreach_tdm_set_media_format(struct q6apm_graph *graph,
+ 	intf_cfg->cfg.slot_mask = 0x0f;
+ 	intf_cfg->cfg.nslots_per_frame = 4;
+ 	intf_cfg->cfg.slot_width = 32;
+-	intf_cfg->cfg.sync_mode = 0;
+-	intf_cfg->cfg.ctrl_invert_sync_pulse = 0;
++	intf_cfg->cfg.sync_mode = 1;
++	intf_cfg->cfg.ctrl_invert_sync_pulse = 1;
+ 	intf_cfg->cfg.ctrl_sync_data_delay = 1;
+ 
+ 	p += intf_sz;
+diff --git a/sound/soc/qcom/sc8280xp.c b/sound/soc/qcom/sc8280xp.c
+index 02d6ccd26..3a05b87ba 100644
+--- a/sound/soc/qcom/sc8280xp.c
++++ b/sound/soc/qcom/sc8280xp.c
+@@ -54,8 +54,12 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
+ 	if (ret && ret != -ENOTSUPP)
+ 		return ret;
+ 
+-	/* The liuqin speaker bus uses the vendor DSP_A frame format. */
+-	if (!strcmp(rtd->card->name, "Xiaomi-Pad-6-Pro") &&
++	/*
++	 * liuqin (4×CS35L41) and yudi (8×CS35L43) both use the vendor's
++	 * DSP_A frame format on the Tertiary TDM bus.
++	 */
++	if ((!strcmp(rtd->card->name, "Xiaomi-Pad-6-Pro") ||
++	     !strcmp(rtd->card->name, "Xiaomi-Pad-6-Max")) &&
+ 	    cpu_dai->id == TERTIARY_TDM_RX_0)
+ 		codec_fmt = SND_SOC_DAIFMT_DSP_A;
+ 
+@@ -79,7 +83,8 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
+ 	if (bclk_freq <= 0)
+ 		return -EINVAL;
+ 
+-	if (!strcmp(rtd->card->name, "Xiaomi-Pad-6-Pro") &&
++	if ((!strcmp(rtd->card->name, "Xiaomi-Pad-6-Pro") ||
++	     !strcmp(rtd->card->name, "Xiaomi-Pad-6-Max")) &&
+ 	    cpu_dai->id == TERTIARY_TDM_RX_0) {
+ 		for_each_rtd_codec_dais(rtd, i, codec_dai) {
+ 			ret = snd_soc_component_set_sysclk(codec_dai->component,
+@@ -171,9 +176,11 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
+ 				    "qcom,sm8450-sndcard") &&
+ 	    cpu_dai->id == TERTIARY_TDM_RX_0) {
+ 		/*
+-		 * liuqin's four CS35L41 speakers use the vendor's 48 kHz,
+-		 * 4-channel S24_LE tertiary-TDM group.  Keep the generic
+-		 * SC8280XP restrictions for every other TDM backend.
++		 * liuqin (4×CS35L41) and yudi (8×CS35L43) both use the
++		 * vendor's 48 kHz, 4-channel S24_LE tertiary-TDM group.
++		 * yudi's eight amps share those four channels, matching the
++		 * vendor resource manager (4ch, slot mask 0xf) and the
++		 * AudioReach TDM topology.
+ 		 */
+ 		channels->min = 4;
+ 		channels->max = 4;
