@@ -23,6 +23,13 @@ echo "== 检查设备连接 $DEV"
 echo "== 上传 /etc 配置覆盖"
 tar -C "$ROOT/device/ubuntu" -czf - etc | "${SSH[@]}" "$DEV" 'tar -C / -xzf -'
 
+echo "== 修正 systemd unit 权限"
+"${SSH[@]}" "$DEV" 'chmod 644 /etc/systemd/system/yudi-*.service 2>/dev/null || true'
+
+echo "== 上传电源键守卫脚本"
+tar -C "$ROOT/device/ubuntu" -czf - usr/local/sbin/yudi-power-key-guard \
+	| "${SSH[@]}" "$DEV" 'tar -C / -xzf -'
+
 echo "== 上传 ALSA UCM（扬声器）"
 tar -C "$ROOT/device/ubuntu" -czf - usr/share/alsa | "${SSH[@]}" "$DEV" 'tar -C / -xzf -'
 
@@ -46,6 +53,18 @@ echo "== 禁用 gsd-media-keys 并停止当前用户实例"
 			systemctl --user stop org.gnome.SettingsDaemon.MediaKeys.service \
 			2>/dev/null || true
 	done
+'
+
+echo "== 确保 suspend / sleep 相关 target 未被 mask"
+"${SSH[@]}" "$DEV" \
+	'systemctl unmask sleep.target suspend.target hibernate.target hybrid-sleep.target >/dev/null 2>&1 || true'
+
+echo "== 安装并启用电源键守卫（开机自动恢复策略）"
+"${SSH[@]}" "$DEV" '
+	set -e
+	chmod 755 /usr/local/sbin/yudi-power-key-guard
+	systemctl daemon-reload
+	systemctl enable --now yudi-power-key-guard.service
 '
 
 echo "== 重启 logind"

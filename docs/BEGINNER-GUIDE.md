@@ -1144,6 +1144,14 @@ systemd-inhibit --list | grep -c handle-power-key
 
 期望 `HandlePowerKey` 是 `"suspend"`，inhibitor 数量是 `0`。
 
+如果日志里出现 `Unit suspend.target is masked, refusing operation`，说明休眠目标被禁用了，先解除：
+
+```bash
+sudo systemctl unmask sleep.target suspend.target hibernate.target hybrid-sleep.target
+```
+
+> 根分区镜像已内置 `yudi-power-key-guard.service`，每次开机自动恢复上述配置；一般不需要手动执行。手动部署时运行 `install-device-config.sh` 也会安装并启用它。
+
 副作用：音量键/媒体键失效。
 
 ### 9.5 待机后唤不醒 / 重启直接进 fastboot

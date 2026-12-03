@@ -1,0 +1,13 @@
+[Unit]
+Description=yudi power key policy guard
+DefaultDependencies=no
+After=local-fs.target
+Before=systemd-logind.service
+ConditionPathIsReadWrite=/etc
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/yudi-power-key-guard
+
+[Install]
+WantedBy=sysinit.target

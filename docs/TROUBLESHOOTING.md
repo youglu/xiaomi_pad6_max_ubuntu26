@@ -91,6 +91,13 @@ journalctl -b | grep -E "PM: suspend (entry|exit)"
 **副作用**：音量键/媒体键失效。如需保留，需要另写轻量输入处理，且不要
 恢复 gsd-media-keys 的电源键 inhibitor。
 
+**如果日志出现 `Unit suspend.target is masked, refusing operation`**：说明
+`suspend.target` 被 `systemctl mask` 过，执行
+`systemctl unmask sleep.target suspend.target hibernate.target hybrid-sleep.target`
+恢复。根分区已内置 `yudi-power-key-guard.service`，每次开机自动解除 mask、
+恢复 logind/dconf 配置并禁用 gsd-media-keys；`install-device-config.sh`
+会安装并启用它。
+
 ## 4. 开机瞬间满亮度，随后突然变暗
 
 **根因**：早期调试时 initramfs 的 `init` 把背光直接写成 `max_brightness`，

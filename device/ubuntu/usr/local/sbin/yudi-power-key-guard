@@ -1,0 +1,63 @@
+#!/bin/sh
+# yudi 电源键策略守卫：每次开机强制恢复正确的 logind / GNOME 配置。
+#
+# 背景：yudi 上电源键曾被手动 `systemctl mask suspend.target` 或
+# gsd-media-keys 抢占，导致“按一下重启”或“按了没反应”。
+# 本脚本在 systemd-logind 启动前运行，保证：
+#   1. logind：短按电源键=待机，长按=关机，合盖=待机；
+#   2. 禁用 gsd-media-keys（它在 Wayland 下抓不到电源键却持有 inhibitor）；
+#   3. 解除 sleep/suspend/hibernate/hybrid-sleep 的 mask；
+#   4. 写入 GNOME dconf 系统默认值并重新编译。
+set -u
+
+changed=0
+
+install -d /etc/systemd/logind.conf.d
+cat > /etc/systemd/logind.conf.d/99-yudi-power.conf <<'EOF'
+[Login]
+# 电源键：短按待机，长按关机。
+HandlePowerKey=suspend
+HandlePowerKeyLongPress=poweroff
+EOF
+
+cat > /etc/systemd/logind.conf.d/99-yudi-lid.conf <<'EOF'
+[Login]
+# 合盖待机，开盖由 pwrkey/input 唤醒源处理。
+HandleLidSwitch=suspend
+HandleLidSwitchExternalPower=suspend
+HandleLidSwitchDocked=ignore
+EOF
+
+install -d /etc/systemd/user
+if [ ! -L /etc/systemd/user/org.gnome.SettingsDaemon.MediaKeys.service ] ||
+   [ "$(readlink /etc/systemd/user/org.gnome.SettingsDaemon.MediaKeys.service)" != /dev/null ]; then
+	ln -sf /dev/null /etc/systemd/user/org.gnome.SettingsDaemon.MediaKeys.service
+fi
+
+for t in sleep.target suspend.target hibernate.target hybrid-sleep.target; do
+	if [ -L "/etc/systemd/system/$t" ] &&
+	   [ "$(readlink "/etc/systemd/system/$t")" = /dev/null ]; then
+		rm -f "/etc/systemd/system/$t"
+		changed=1
+	fi
+done
+
+install -d /etc/dconf/db/local.d /etc/dconf/profile
+cat > /etc/dconf/db/local.d/00-yudi-power <<'EOF'
+[org/gnome/settings-daemon/plugins/power]
+# 默认行为在 yudi 上会关机/无响应，统一改成待机。
+power-button-action='suspend'
+EOF
+
+cat > /etc/dconf/profile/user <<'EOF'
+user-db:user
+system-db:local
+EOF
+
+if [ "$changed" = 1 ]; then
+	systemctl daemon-reload
+fi
+
+if command -v dconf >/dev/null 2>&1; then
+	dconf update >/dev/null 2>&1 || true
+fi
