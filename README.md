@@ -11,7 +11,7 @@ Ubuntu 26.04 + Mainline Linux 方案，移植到 **Xiaomi Pad 6 Max 14（yudi，
 本仓库只包含 **源码改动、构建脚本、调试工具与文档**，不包含内核镜像、boot 镜像、
 厂商固件与任何设备专属数据（MAC / 序列号 / 校准数据）。
 
-## 当前状态（2026-12-02）
+## 当前状态（2026-12-03）
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
@@ -36,6 +36,7 @@ Ubuntu 26.04 + Mainline Linux 方案，移植到 **Xiaomi Pad 6 Max 14（yudi，
 
 ## 按场景查阅
 
+- **第一次使用 / 新手入门（推荐先看）**：[docs/BEGINNER-GUIDE.md](docs/BEGINNER-GUIDE.md)
 - **从零刷入另一台设备**：[docs/INSTALL-QUICKSTART.md](docs/INSTALL-QUICKSTART.md)
 - **遇到黑屏/电源键/蓝牙等问题**：[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
 - **Android ↔ Ubuntu 双系统**：[docs/DUALBOOT.md](docs/DUALBOOT.md)
