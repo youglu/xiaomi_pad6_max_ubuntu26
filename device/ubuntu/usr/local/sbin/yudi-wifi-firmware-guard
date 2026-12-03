@@ -1,0 +1,50 @@
+#!/bin/sh
+# yudi: 保证 WCN6855 始终使用本机厂商固件（5G 前端校准），
+# 防止 linux-firmware / 手动拷贝把 /lib/firmware 下的文件覆盖成上游通用版本。
+set -u
+
+SRC=/usr/local/lib/yudi-wifi-firmware
+DST=/lib/firmware/ath11k/WCN6855
+FILES="amss.bin.zst m3.bin.zst board-2.bin.zst regdb.bin.zst"
+
+changed=0
+log() {
+	echo "yudi-wifi-fw: $*"
+	command -v logger >/dev/null 2>&1 && logger -t yudi-wifi-fw "$*"
+}
+
+[ -d "$SRC" ] || { log "reference dir $SRC missing, skip"; exit 0; }
+
+for f in $FILES; do
+	[ -f "$SRC/$f" ] || continue
+
+	if [ ! -f "$DST/hw2.0/$f" ] || ! cmp -s "$SRC/$f" "$DST/hw2.0/$f"; then
+		if cp -f "$SRC/$f" "$DST/hw2.0/$f"; then
+			log "restored hw2.0/$f"
+			changed=1
+		else
+			log "FAILED to restore hw2.0/$f"
+		fi
+	fi
+
+	if [ -L "$DST/hw2.1/$f" ]; then
+		if [ "$(readlink "$DST/hw2.1/$f")" != "../hw2.0/$f" ]; then
+			ln -sfn "../hw2.0/$f" "$DST/hw2.1/$f"
+			log "fixed link hw2.1/$f"
+			changed=1
+		fi
+	elif [ -f "$DST/hw2.1/$f" ]; then
+		if ! cmp -s "$SRC/$f" "$DST/hw2.1/$f"; then
+			cp -f "$SRC/$f" "$DST/hw2.1/$f"
+			log "restored hw2.1/$f"
+			changed=1
+		fi
+	else
+		ln -sfn "../hw2.0/$f" "$DST/hw2.1/$f"
+		log "created link hw2.1/$f"
+		changed=1
+	fi
+done
+
+[ "$changed" = 1 ] && sync
+exit 0

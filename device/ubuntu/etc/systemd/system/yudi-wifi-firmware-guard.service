@@ -1,0 +1,11 @@
+[Unit]
+Description=Restore yudi WCN6855 vendor Wi-Fi firmware
+After=local-fs.target
+ConditionPathExists=/usr/local/lib/yudi-wifi-firmware
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/yudi-wifi-firmware-guard
+
+[Install]
+WantedBy=multi-user.target

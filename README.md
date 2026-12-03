@@ -20,7 +20,7 @@ Ubuntu 26.04 + Mainline Linux 方案，移植到 **Xiaomi Pad 6 Max 14（yudi，
 | 背光 | ✅ | ktz8866（含 ABL 遗留 PWM_EN 位清理）；开机中等亮度 |
 | GPU | ✅ | Adreno 730，freedreno/msm 硬件加速 |
 | 触摸 | ✅ | Novatek NT36532 on SPI4；坐标转置已固化进驱动（v67） |
-| Wi-Fi | ✅ | WCN6855（ath11k，PCIe） |
+| Wi-Fi | ✅ | WCN6855（ath11k，PCIe）；厂商 HSP2.0 固件 + 本机 BDF，5G 已修复（-20 dBm / 2401 Mbps） |
 | 蓝牙 | ✅ | WCN6855，DTS `local-bd-address` 修复后 controller 正常 |
 | USB 控制台 | ✅ | USB gadget ACM（`/dev/ttyACM0`） |
 | GDM / GNOME / Wayland | ✅ | Ubuntu 26.04 登录界面与桌面 |
@@ -41,6 +41,7 @@ Ubuntu 26.04 + Mainline Linux 方案，移植到 **Xiaomi Pad 6 Max 14（yudi，
 - **Android ↔ Ubuntu 双系统**：[docs/DUALBOOT.md](docs/DUALBOOT.md)
 - **蓝牙 BD 地址**：[docs/BLUETOOTH.md](docs/BLUETOOTH.md)
 - **网络固定 MAC/IP**：[docs/NETWORK-config.md](docs/NETWORK-config.md)
+- **5G 弱信号修复（固件/BDF/MAC）**：[docs/NETWORK-config.md](docs/NETWORK-config.md#5g-弱信号修复wcn6855厂商-hsp20-固件--本机-bdf)
 
 ## 仓库结构
 
