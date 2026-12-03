@@ -123,6 +123,40 @@ systemctl restart gdm    # 仍不恢复时
 **固化**：`yudi-power-key-guard.service` 每次开机自动解绑 fbcon；根分区镜像
 已内置该逻辑。
 
+### 3.2 DSI 时钟 WARNING 修复尝试（失败记录，2026-12-03）
+
+**尝试**：把 `dispcc-sm8450.c` 里 DSI1 的三个时钟
+`disp_cc_mdss_pclk1_clk`、`disp_cc_mdss_byte1_clk`、
+`disp_cc_mdss_byte1_intf_clk` 的 `halt_check` 从 `BRANCH_HALT` 改成
+`BRANCH_HALT_VOTED`，想跳过 suspend 时的 halt 轮询。
+
+**结果**：v95 镜像刷入后设备无法启动，USB 不枚举；回滚
+`boot-yudi-v94-wifi.img` 后恢复。该补丁已撤销，不要直接重试。
+
+**打包时还踩了两个坑**：
+
+- v94 是 23M 的 raw boot 镜像，**没有 AVB footer**；不要给 boot 镜像加
+  `avbtool add_hash_footer`，除非确认当前 bootloader 接受。
+- v94 实际使用的 DTB/ramdisk 不是 `output/boot/yudi-abl.dtb` 和
+  `output/initramfs/yudi-initramfs.cpio.gz` 的当前内容。必须从 v94 镜像
+  解包复用：
+
+```bash
+python3 tools/aosp-mkbootimg/unpack_bootimg.py \
+  --boot_img output/boot/boot-yudi-v94-wifi.img --out /tmp/v94
+# v94: dtb 219540 字节 @0x11f00000, ramdisk 7990497 字节
+```
+
+**后续正确做法**：
+
+1. 不要盲改 clock halt 检查；
+2. 先通过 UART 或 pstore/ramoops 抓到失败启动的完整日志；
+3. 确认是 DSI 时钟初始化卡死，还是内核/模块/打包问题；
+4. 做最小补丁，并保留 v94 作为可回滚镜像。
+
+当前结论：`status stuck at 'on'` 只是 suspend 时的 WARNING，不影响正常
+使用；在拿到失败启动日志前，不建议继续改内核。
+
 ## 4. 开机瞬间满亮度，随后突然变暗
 
 **根因**：早期调试时 initramfs 的 `init` 把背光直接写成 `max_brightness`，
