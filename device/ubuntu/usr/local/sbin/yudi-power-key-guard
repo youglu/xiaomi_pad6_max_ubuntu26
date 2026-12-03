@@ -34,6 +34,14 @@ if [ ! -L /etc/systemd/user/org.gnome.SettingsDaemon.MediaKeys.service ] ||
 	ln -sf /dev/null /etc/systemd/user/org.gnome.SettingsDaemon.MediaKeys.service
 fi
 
+# 解绑 fbcon，避免内核日志（尤其是 suspend/resume 的 WARNING 栈）
+# 覆盖 GNOME 桌面，导致屏幕停在日志界面。
+for v in /sys/class/vtconsole/vtcon*; do
+	if [ -r "$v/name" ] && grep -q "frame buffer device" "$v/name" 2>/dev/null; then
+		echo 0 > "$v/bind" 2>/dev/null || true
+	fi
+done
+
 for t in sleep.target suspend.target hibernate.target hybrid-sleep.target; do
 	if [ -L "/etc/systemd/system/$t" ] &&
 	   [ "$(readlink "/etc/systemd/system/$t")" = /dev/null ]; then

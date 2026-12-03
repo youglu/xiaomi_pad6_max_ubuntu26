@@ -454,6 +454,18 @@ journalctl -b | grep -E "PM: suspend (entry|exit)"
 
 看到 `PM: suspend entry (deep)` 和 `PM: suspend exit` 就说明正常。
 
+**如果唤醒后屏幕停在日志、看不到桌面：**
+
+这是 fbcon 还占着显示、GNOME 没拿回 DRM 导致的。开机守卫已经会在每次启动时自动解绑 fbcon。临时恢复可以执行：
+
+```bash
+sudo loginctl unlock-session 1
+sudo sh -c 'echo 0 > /sys/class/vtconsole/vtcon1/bind'
+sudo systemctl restart gdm    # 仍不恢复时
+```
+
+> 内核日志里出现 `disp_cc_mdss_* status stuck at 'on'` 的 WARNING，是 MSM DSI 时钟的已知问题，不影响 suspend 本身；屏幕日志被 fbcon 覆盖才是桌面回不来的直接原因。
+
 **如果短按电源键直接关机，或按了没反应：**
 
 说明电源键策略没装好。在电脑上执行（需要仓库和 SSH）：

@@ -98,6 +98,31 @@ journalctl -b | grep -E "PM: suspend (entry|exit)"
 恢复 logind/dconf 配置并禁用 gsd-media-keys；`install-device-config.sh`
 会安装并启用它。
 
+### 3.1 待机唤醒后屏幕停在日志
+
+**现象**：短按电源键后系统进入 suspend，唤醒后屏幕没有回到桌面，而是停在
+内核日志或 WARNING 栈。
+
+**根因**：
+
+- `fbcon` 仍绑定在 framebuffer 上，GNOME 无法拿回 DRM master；
+- suspend 时 MSM DSI 关闭时钟会报
+  `disp_cc_mdss_pclk1_clk status stuck at 'on'`、
+  `disp_cc_mdss_byte1_intf_clk status stuck at 'on'` 等 WARNING，
+  调用栈为 `dsi_link_clk_disable_6g` → `msm_dsi_host_power_off`。
+  这是内核 DSI 时钟问题，不影响 suspend 本身，但会刷屏。
+
+**临时恢复**：
+
+```bash
+loginctl unlock-session 1
+echo 0 > /sys/class/vtconsole/vtcon1/bind
+systemctl restart gdm    # 仍不恢复时
+```
+
+**固化**：`yudi-power-key-guard.service` 每次开机自动解绑 fbcon；根分区镜像
+已内置该逻辑。
+
 ## 4. 开机瞬间满亮度，随后突然变暗
 
 **根因**：早期调试时 initramfs 的 `init` 把背光直接写成 `max_brightness`，
