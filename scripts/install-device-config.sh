@@ -5,11 +5,12 @@
 #   scripts/install-device-config.sh
 #   DEV=root@192.168.42.2 scripts/install-device-config.sh
 #
-# 做三件事：
+# 做四件事：
 #   1. 安装 logind 策略：短按电源键=待机、长按=关机、合盖=待机
 #   2. 写入 GNOME dconf 系统默认值：power-button-action='suspend'
 #   3. 禁用 gsd-media-keys：它在 Wayland 下持有 handle-power-key 的 block
 #      inhibitor 却抓不到按键，导致电源键行为异常（关机或无响应）
+#   4. 安装扬声器 UCM 与 libcanberra-pulse（GNOME 声音设置 Test 按钮依赖）
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
@@ -21,6 +22,13 @@ echo "== 检查设备连接 $DEV"
 
 echo "== 上传 /etc 配置覆盖"
 tar -C "$ROOT/device/ubuntu" -czf - etc | "${SSH[@]}" "$DEV" 'tar -C / -xzf -'
+
+echo "== 上传 ALSA UCM（扬声器）"
+tar -C "$ROOT/device/ubuntu" -czf - usr/share/alsa | "${SSH[@]}" "$DEV" 'tar -C / -xzf -'
+
+echo "== 确保 libcanberra-pulse（GNOME 声音设置 Test 按钮依赖）"
+"${SSH[@]}" "$DEV" \
+	'dpkg -s libcanberra-pulse >/dev/null 2>&1 || apt-get install -y --no-install-recommends libcanberra-pulse'
 
 echo "== 应用 dconf 系统默认值"
 "${SSH[@]}" "$DEV" 'dconf update'

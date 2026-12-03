@@ -27,7 +27,7 @@ Ubuntu 26.04 + Mainline Linux 方案，移植到 **Xiaomi Pad 6 Max 14（yudi，
 | 电源键 / 合盖待机 | ✅ | 短按待机、再按唤醒；合盖待机、开盖唤醒 |
 | Suspend | ✅ | s2idle 与 deep 均验证可唤醒 |
 | 双系统切换 | ✅ | Ubuntu 桌面图标 ↔ Android Magisk 模块“操作”按钮 |
-| 音频 | ❓ | 未验证 |
+| 音频 | ✅ | 8× CS35L43（TERTIARY TDM 4×32bit）；ALSA 与 PipeWire 均可用，左右声道分离 |
 | 传感器 / 自动旋转 | ❓ | iio-sensor-proxy 未启用 |
 | 手写笔 | ❓ | 输入设备可枚举，坐标映射待实测 |
 | 摄像头 | ❓ | 未验证 |
@@ -40,6 +40,7 @@ Ubuntu 26.04 + Mainline Linux 方案，移植到 **Xiaomi Pad 6 Max 14（yudi，
 - **遇到黑屏/电源键/蓝牙等问题**：[docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)
 - **Android ↔ Ubuntu 双系统**：[docs/DUALBOOT.md](docs/DUALBOOT.md)
 - **蓝牙 BD 地址**：[docs/BLUETOOTH.md](docs/BLUETOOTH.md)
+- **扬声器无声 / 左右声道 / UCM**：[docs/AUDIO-config.md](docs/AUDIO-config.md)
 - **网络固定 MAC/IP**：[docs/NETWORK-config.md](docs/NETWORK-config.md)
 - **5G 弱信号修复（固件/BDF/MAC）**：[docs/NETWORK-config.md](docs/NETWORK-config.md#5g-弱信号修复wcn6855厂商-hsp20-固件--本机-bdf)
 
