@@ -212,3 +212,51 @@ cat /mnt/lf/status.log; tail -100 /mnt/lf/dmesg.log
 
 - 启动时间线：`systemd-analyze`、`dmesg | grep -E "display|msmdrmfb|Console: switching"`
 - 待机验证：`journalctl -b | grep -E "PM: suspend|Power key"`
+
+## 8. 刷入新内核后声音/电源/显示失效（模块版本不匹配）
+
+**现象**（2026-12-04 实际发生）：刷入 v96 内核 `g2029d86a083b #10` 后，
+`aplay -l` 为空，`lsmod` 看不到 `snd_soc_cs35l41` / `q6apm`，电源与显示相关
+后期模块也未加载；Wi-Fi、蓝牙可能仍然正常。
+
+**根因**：boot 镜像里的 kernelrelease 与 rootfs 的 `/lib/modules/<krel>` 不一致。
+v94 的 rootfs 模块、音频 UCM、电源策略都装在 `g981bf1a945eb-dirty` 目录下；
+v96 内核是 `g2029d86a083b`，rootfs 没有对应目录，只有 initramfs 内置模块能加载，
+声音/电源等后期模块全部缺失。
+
+**确认方法**：
+
+```bash
+uname -r
+ls /lib/modules/
+modinfo -F vermagic /lib/modules/$(uname -r)/kernel/sound/soc/codecs/snd-soc-cs35l41.ko
+dmesg | grep -i -E "module.*(fail|mismatch)|disagrees about version"
+```
+
+**修复**：
+
+- 首选：把 boot_a 回滚到与 rootfs 匹配的 v94 镜像（本次做法）。
+- 或者：为当前 kernelrelease 重新编译并安装**全部**模块与 UCM，不能只刷内核。
+
+**本次恢复记录（2026-12-04）**：
+
+1. 只读备份当前 boot_a（`/dev/sde14`，192MiB）到
+   `output/boot/boot_a-backup-g2029d-20261204.img`。
+2. 将 `output/boot/boot_a-backup-before-v95.img`（完整 192MiB v94 分区镜像，
+   前 23MiB 与 `boot-yudi-v94-wifi.img` sha256 一致）写入 `/dev/sde14`，
+   写入后回读 sha256 一致。
+3. 正常重启并验证：`uname -r` 为 `g981bf1a945eb-dirty`；DSI `2880x1800`
+   连接；ktz8866 背光正常；`Xiaomi-Pad-6-Max` 声卡 + 8×CS35L41 +
+   PipeWire Multichannel sink 正常；`wlp1s0` 已连接且 MAC 固定；
+   `hci0` UP RUNNING；`pmic_pwrkey` 与 `deep` 休眠正常。
+4. 源码工作区回到 v94 时代（2026-12-03 15:13）状态：
+   `liuqin-6.17` commit `7f9bbd3ec`；恢复前的改动保存在
+   `backup/pre-v94-20261204`（commit `f7ad182ee`）。
+   v96 USB-C/DP 的脚本与文档改动保存在 `backup/v96-usbc-20261204`
+   （commit `b02b133`）。
+
+**注意**：
+
+- 回滚要写**完整分区镜像**，不要只写 23MiB 的 boot 镜像后就假设尾部干净。
+- 不要给 boot 镜像加 AVB footer（见第 3.2 节）。
+- 只改 `boot_a`，不要动 userdata / vendor_boot / Android 分区。

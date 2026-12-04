@@ -11,7 +11,7 @@ Ubuntu 26.04 + Mainline Linux 方案，移植到 **Xiaomi Pad 6 Max 14（yudi，
 本仓库只包含 **源码改动、构建脚本、调试工具与文档**，不包含内核镜像、boot 镜像、
 厂商固件与任何设备专属数据（MAC / 序列号 / 校准数据）。
 
-## 当前状态（2026-12-03）
+## 当前状态（2026-12-04）
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
@@ -33,6 +33,13 @@ Ubuntu 26.04 + Mainline Linux 方案，移植到 **Xiaomi Pad 6 Max 14（yudi，
 | 摄像头 | ❓ | 未验证 |
 
 > ✅ = 实机验证通过；❓ = 尚未验证，不代表可用。
+
+> **当前运行版本（2026-12-04 恢复）**：`boot_a` 为
+> `boot-yudi-v94-wifi.img`（`6.17.0-rc1-g981bf1a945eb-dirty #9`），与 rootfs
+> 的 `/lib/modules/g981bf1a945eb-dirty`、音频 UCM 完全匹配。
+> v96 的 USB-C OTG/DP 改动未启用，保存在分支 `backup/v96-usbc-20261204`。
+> 若刷入新内核后出现声音/电源/显示失效，见
+> [docs/TROUBLESHOOTING.md 第 8 节](docs/TROUBLESHOOTING.md#8-刷入新内核后声音电源显示失效模块版本不匹配)。
 
 ## 按场景查阅
 
