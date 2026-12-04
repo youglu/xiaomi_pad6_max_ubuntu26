@@ -102,7 +102,7 @@ while [ $i -lt 25 ] && [ ! -e /sys/bus/i2c/devices/i2c-5 ]; do
 done
 msg "usb: i2c buses: $(ls /sys/bus/i2c/devices 2>/dev/null | tr '\n' ' ')"
 
-for m in phy-snps-eusb2 phy-qcom-qmp-combo phy-qcom-i2c-eusb2-repeater phy-qcom-eusb2-repeater libcomposite u_serial usb_f_acm usb_f_rndis; do
+for m in phy-snps-eusb2 phy-qcom-qmp-combo phy-qcom-i2c-eusb2-repeater phy-qcom-eusb2-repeater ps5169 libcomposite u_serial usb_f_acm usb_f_rndis; do
 	modprobe "$m" || msg "modprobe $m failed"
 done
 pmsg "usb modules done: $(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')"
@@ -136,10 +136,15 @@ setup_gadget() {
 	fi
 }
 
-# dwc3/PHY 是模块，probe 较晚：先切 device 角色，再最多等 20s 让 UDC 出现
-for r in /sys/class/usb_role/*/role; do
-	[ -w "$r" ] && echo device > "$r" 2>/dev/null
-done
+# dwc3/PHY 是模块，probe 较晚：若还没有 UDC，就把角色切到 device，保住
+# USB gadget 调试通道（接电脑时 PD 若报 USB_ROLE_NONE，也能靠这里兜底）。
+# 已经有 UDC 说明 PD 已把端口置为 device，不要再写；若已按 UCSI 进入 host
+# （接键鼠/扩展坞），也不能强抢，否则会把 host 角色打掉。
+if [ -z "$(ls /sys/class/udc 2>/dev/null)" ]; then
+	for r in /sys/class/usb_role/*/role; do
+		[ -w "$r" ] && echo device > "$r" 2>/dev/null
+	done
+fi
 i=0
 while [ $i -lt 40 ] && [ -z "$(ls /sys/class/udc 2>/dev/null)" ]; do
 	sleep 0.5

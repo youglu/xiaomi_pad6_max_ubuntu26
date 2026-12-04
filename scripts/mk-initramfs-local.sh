@@ -19,7 +19,7 @@ michael_mic cmac ccm gcm ctr
 libcomposite u_serial usb_f_acm usb_f_rndis
 msm gpucc-sm8450 panel-xiaomi-m80 ktz8866 backlight gpi spi-geni-qcom novatek-nt36532-spi
 i2c-qcom-geni spi-geni-qcom
-pmic_glink qcom_battmgr qcom_pmic_typec ucsi
+pmic_glink qcom_battmgr qcom_pmic_typec ucsi ps5169
 qcom-spmi-adc5 qcom-spmi-temp-alarm"
 
 echo "== modules_install -> $STAGE (kernelrelease=$KREL)"

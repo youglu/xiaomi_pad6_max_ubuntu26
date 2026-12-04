@@ -428,3 +428,46 @@ bash scripts/mk-boot-diag.sh
     `PM: suspend entry (s2idle/deep)` → `PM: suspend exit`；
   - **s2idle 与 deep 两种模式实测都能正常恢复**。
 - 说明：默认 `mem_sleep` 仍为 `deep`；如需更保守可 `echo s2idle > /sys/power/mem_sleep`。
+
+## Type-C 键鼠 / 外接屏（2026-12-04，v96 镜像，待实测）
+
+### 改动
+
+1. `&usb_1_dwc3` 从 `peripheral` 改为 OTG 双角色：
+   `dr_mode = "otg"`、`usb-role-switch`、`role-switch-default-mode = "host"`，
+   PHY 为 `<&usb_1_hsphy>, <&usb_1_qmpphy QMP_USB43DP_USB3_PHY>`；
+   `&usb_1` 去掉只适用于 USB2-only 的 `qcom,select-utmi-as-pipe-clk`。
+   数据角色来自 ADSP 上的 PD（pmic-glink/UCSI）：UCSI 对不认识的外设会报
+   `USB_ROLE_NONE`，dwc3 落到默认 host，Type-C 键鼠/扩展坞才能用（与 liuqin 一致）。
+2. `&usb_1_qmpphy` 显式设置
+   `compatible = "qcom,sm8475-qmp-usb3-dp-phy", "qcom,sm8450-qmp-usb3-dp-phy"`。
+   sm8450 兼容项在驱动里映射到 **sm8350** 的 serdes/PLL 参数，与 sm8475 PHY
+   不匹配，这是之前 `DP PHY initialization failed: -110` 的疑似根因。
+3. PS5169 注册为 `typec_retimer`，连接器用 `retimer-switch = <&ps5169>` 引用；
+   pmic-glink altmode 在 DP/USB 状态切换时会同时驱动 fsa4480（mux）与 PS5169
+   （retimer，配置 DP/USB 通道、AUX 与 HPD）。
+4. initramfs：提前 `modprobe ps5169`；并在等待 UDC 的循环里**持续**把
+   `/sys/class/usb_role/*/role` 写回 `device`，保证接电脑时 gadget 网络
+   （ACM + RNDIS，`192.168.42.2`）仍是可靠的救援通道。
+
+### 与充电 / 调试的关系
+
+- 充电：PD 供电协商在 ADSP，`power-role = "dual"` 未改；OTG host 只影响数据角色，
+  不影响插充电器或 PD 扩展坞取电。
+- 调试：接电脑时 PD 报 data role=device，dwc3 回到 device，gadget 正常；
+  若 PD 报 `NONE`，开机阶段由 initramfs 强制 device 兜底。运行中如角色被切成
+  host 导致 gadget 消失，可 SSH 或本地执行：
+
+  ```sh
+  echo device | sudo tee /sys/class/usb_role/*/role
+  ```
+
+### 待实测确认
+
+- 插 USB-C 键鼠：`lsusb` 能看到设备，`/sys/class/typec/port0/data_role` 为 `host`。
+- 插外接屏：dmesg 出现 pmic_glink altmode 的 DP 通知，`card0-DP-1` 变 connected，
+  `DP PHY initialization failed` 不再出现。
+- 接电脑：`192.168.42.2` 的 SSH 与 `/dev/ttyACM0` 仍可用。
+- 插充电器：`/sys/class/power_supply/*/status` 正常充电。
+
+回滚：`fastboot flash boot_a output/boot/boot_a-backup-before-v95.img`（或上一版可用镜像）。

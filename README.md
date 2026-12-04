@@ -23,6 +23,8 @@ Ubuntu 26.04 + Mainline Linux 方案，移植到 **Xiaomi Pad 6 Max 14（yudi，
 | Wi-Fi | ✅ | WCN6855（ath11k，PCIe）；厂商 HSP2.0 固件 + 本机 BDF，5G 已修复（-20 dBm / 2401 Mbps） |
 | 蓝牙 | ✅ | WCN6855，DTS `local-bd-address` 修复后 controller 正常 |
 | USB 控制台 | ✅ | USB gadget ACM（`/dev/ttyACM0`） |
+| USB-C 键鼠（OTG host） | 🟡 | v96 改为 OTG 双角色，待实测 |
+| USB-C 外接屏（DP Alt Mode） | 🟡 | v96 修正 sm8475 PHY 参数并接入 PS5169 retimer，待实测 |
 | GDM / GNOME / Wayland | ✅ | Ubuntu 26.04 登录界面与桌面 |
 | 电源键 / 合盖待机 | ✅ | 短按待机、再按唤醒；合盖待机、开盖唤醒 |
 | Suspend | ✅ | s2idle 与 deep 均验证可唤醒 |
@@ -32,7 +34,7 @@ Ubuntu 26.04 + Mainline Linux 方案，移植到 **Xiaomi Pad 6 Max 14（yudi，
 | 手写笔 | ❓ | 输入设备可枚举，坐标映射待实测 |
 | 摄像头 | ❓ | 未验证 |
 
-> ✅ = 实机验证通过；❓ = 尚未验证，不代表可用。
+> ✅ = 实机验证通过；🟡 = 已实现/已构建，待实机验证；❓ = 尚未验证，不代表可用。
 
 ## 按场景查阅
 
