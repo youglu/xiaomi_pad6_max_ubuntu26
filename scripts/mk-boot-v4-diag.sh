@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ROOT=${ROOT:-$(cd -- "$(dirname -- "$0")/.." && pwd)}
-SRC=${SRC:-$ROOT/linux-6.17}
+SRC=${SRC:-$ROOT/linux-sm8450-yudi}
 OUT=${OUT:-$ROOT/output/boot/boot-yudi-v4-diag.img}
 MKBOOTIMG=${MKBOOTIMG:-$ROOT/tools/aosp-mkbootimg/mkbootimg.py}
 AVBTOOL=${AVBTOOL:-python3 $ROOT/tools/avb/avbtool.py}

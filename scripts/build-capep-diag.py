@@ -102,7 +102,7 @@ def main():
     #       vdda-phy = pm8350_l5   (0.88V, 0x232)
     #       vdda-pll = pm8350c_l10 (1.2V,  0x233)
     #     若 ABL 随后仍用 dtbo 把 phy 的 compatible 改回厂商名，
-    #     linux-6.17 的 qmp-ufs 驱动已加了同名 alias，两条路都能绑上。
+    #     linux-sm8450-yudi 的 qmp-ufs 驱动已加了同名 alias，两条路都能绑上。
     def node_block(name):
         m = re.search(r"(\n\t\t" + re.escape(name) + r" \{\n)(.*?)(\n\t\t\};)",
                       text, re.S)

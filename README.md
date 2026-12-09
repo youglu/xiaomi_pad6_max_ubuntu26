@@ -82,7 +82,7 @@ tools/          触摸事件抓取、可视化、串口调试工具
 1. 内核（在 liuqin-6.17 树上应用补丁后）：
 
 ```bash
-git -C linux-6.17 apply kernel/patches/0001-yudi-sm8475-mainline-support.patch
+git -C linux-sm8450-yudi apply kernel/patches/0001-yudi-sm8475-mainline-support.patch
 # 合并 kernel/config/yudi.config 后编译
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image.gz
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- qcom/sm8475-xiaomi-yudi.dtb
@@ -106,7 +106,7 @@ scripts/mk-initramfs-local.sh
 python3 tools/aosp-mkbootimg/mkbootimg.py \
   --header_version 2 --pagesize 4096 --base 0 \
   --kernel_offset 0x00008000 --ramdisk_offset 0x01000000 --tags_offset 0x00000100 \
-  --kernel linux-6.17/arch/arm64/boot/Image.gz \
+  --kernel linux-sm8450-yudi/arch/arm64/boot/Image.gz \
   --ramdisk output/initramfs/yudi-initramfs.cpio.gz \
   --dtb output/boot/yudi-abl.dtb --dtb_offset 0x01f00000 \
   --cmdline "earlycon=simplefb keep_bootcon console=tty0 console=ttyGS0,115200 initcall_blacklist=simplefb_driver_init ignore_loglevel loglevel=8 clk_ignore_unused pd_ignore_unused rootwait panic=0" \

@@ -15,7 +15,7 @@
 set -euo pipefail
 
 ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
-K=$ROOT/linux-6.17
+K=$ROOT/linux-sm8450-yudi
 SRC_DTB=${SRC_DTB:-$K/arch/arm64/boot/dts/qcom/sm8475-xiaomi-yudi.dtb}
 VENDOR_BOOT=${VENDOR_BOOT:-/run/media/youg/diskE1/yudi_bl_backup/vendor_boot_a.img}
 DTBO_DIR=${DTBO_DIR:-$ROOT/yudi-hardware/dtb/dtbo}

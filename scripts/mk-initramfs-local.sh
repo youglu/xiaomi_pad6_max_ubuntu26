@@ -6,7 +6,7 @@
 set -euo pipefail
 
 ROOT=${ROOT:-$(cd -- "$(dirname -- "$0")/.." && pwd)}
-SRC=$ROOT/linux-6.17
+SRC=$ROOT/linux-sm8450-yudi
 # 模块目录名必须与已编译 Image 的 kernelrelease 一致。
 # 提交 DTS 等改动会改变 git HEAD，从而改变 make kernelrelease；
 # 若 Image 是旧 HEAD 构建的，必须显式指定 KREL，否则内核找不到模块

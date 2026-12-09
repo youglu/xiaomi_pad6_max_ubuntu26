@@ -22,7 +22,7 @@
 set -euo pipefail
 
 ROOT=${ROOT:-$(cd -- "$(dirname -- "$0")/.." && pwd)}
-SRC=${SRC:-$ROOT/linux-6.17}
+SRC=${SRC:-$ROOT/linux-sm8450-yudi}
 WS=${WS:-$ROOT}
 DTB=${DTB:-$WS/output/boot/dtb-03-diag.dtb}
 RAMDISK=${RAMDISK:-$WS/output/initramfs/yudi-initramfs.cpio.gz}

@@ -8,7 +8,7 @@
 
 ## 1. 故障现象
 
-2026-12-09 下午重新编译 linux-6.17 内核并打包 boot.img 后，`fastboot boot` 设备黑屏不启动。
+2026-12-09 下午重新编译 linux-sm8450-yudi 内核并打包 boot.img 后，`fastboot boot` 设备黑屏不启动。
 根因：**Qualcomm SM8450 特有的 boot 内存映射地址被误写为通用 ARM64 布局**。
 
 ## 2. 根因定位
@@ -76,25 +76,25 @@ mkbootimg \
 
 ### Step 4 · 源码树还原（可编译版本）
 
-linux-6.17 当前 HEAD 是 `981bf1a94`，v99-era 对应 git commit `7f9bbd3ec`。
+linux-sm8450-yudi 当前 HEAD 是 `981bf1a94`，v99-era 对应 git commit `7f9bbd3ec`。
 采用 **checkout 文件而不移动 HEAD** 的方式，避免破坏当前提交历史：
 
 ```bash
-cd linux-6.17
+cd linux-sm8450-yudi
 git stash push -u -m "pre-v99-restore"     # 备份当前
 git checkout 7f9bbd3ec -- .                 # 还原文件内容
 git checkout -b restore/boot-working-v99    # 建分支
 git add -A && git commit -m "restore: revert to v99 state"
 ```
 
-还原后 linux-6.17 仓库分支：`restore/boot-working-v99`
+还原后 linux-sm8450-yudi 仓库分支：`restore/boot-working-v99`
 还原后 xiaomi_pad6_max_ubuntu26 仓库分支：`restore/boot-working-v99`
 
 ## 4. 相关联的仓库与分支
 
 | 仓库 | 远程 URL | 还原分支 | 基线 commit |
 |---|---|---|---|
-| **linux-6.17** | `https://github.com/youglu/linux-sm8450-liuqin.git` | `restore/boot-working-v99` | `f9787029a` |
+| **linux-sm8450-yudi** | `https://github.com/youglu/linux-sm8450-liuqin.git` | `restore/boot-working-v99` | `f9787029a` |
 | **xiaomi_pad6_max_ubuntu26** | `https://github.com/youglu/xiaomi_pad6_max_ubuntu26.git` | `restore/boot-working-v99` | 本仓库新建 |
 
 ## 5. 关键产物 SHA256

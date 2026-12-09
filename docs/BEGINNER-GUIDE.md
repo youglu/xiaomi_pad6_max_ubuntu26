@@ -976,7 +976,7 @@ cat /proc/asound/cards
 如果没有 `cs35l41` 模块，在内核源码目录构建并安装：
 
 ```bash
-cd linux-6.17
+cd linux-sm8450-yudi
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j8 \
      M=sound/soc/codecs snd-soc-cs35l41.ko
 
@@ -994,12 +994,12 @@ UCM 配置由 `install-device-config.sh` 安装，它会同时装 `libcanberra-p
 
 只有需要改内核/设备树/initramfs 时才做。
 
-> 下面的命令假设你已经有一份可编译的 `linux-6.17` 内核树，并且 `scripts/mk-initramfs-local.sh` 里的路径与你的环境一致。普通用户请直接用预编译的 `boot-yudi-v94-wifi.img`，不要自己构建。
+> 下面的命令假设你已经有一份可编译的 `linux-sm8450-yudi` 内核树，并且 `scripts/mk-initramfs-local.sh` 里的路径与你的环境一致。普通用户请直接用预编译的 `boot-yudi-v94-wifi.img`，不要自己构建。
 
 #### 8.9.1 编译内核
 
 ```bash
-cd linux-6.17
+cd linux-sm8450-yudi
 make -j$(nproc) ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image.gz
 make -j$(nproc) ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- modules
 ```
@@ -1049,7 +1049,7 @@ modinfo -F vermagic lib/modules/*/kernel/drivers/gpu/drm/panel/panel-xiaomi-m80.
 python3 tools/aosp-mkbootimg/mkbootimg.py \
   --header_version 2 \
   --base 0x00000000 \
-  --kernel linux-6.17/arch/arm64/boot/Image.gz \
+  --kernel linux-sm8450-yudi/arch/arm64/boot/Image.gz \
   --ramdisk output/initramfs/yudi-initramfs-new.cpio.gz \
   --dtb output/boot/yudi-abl-new.dtb \
   --kernel_offset 0x8000 \

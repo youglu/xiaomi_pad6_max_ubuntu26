@@ -76,7 +76,7 @@ GNOME 设置面板的 Test 按钮通过 libcanberra 播放，rootfs 缺少 `libc
 
 ## 4. 代码改动
 
-内核（`linux-6.17`）：
+内核（`linux-sm8450-yudi`）：
 
 | 文件 | 改动 |
 |---|---|

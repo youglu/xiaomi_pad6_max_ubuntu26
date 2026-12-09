@@ -252,7 +252,7 @@ hung_task_panic=1 softlockup_panic=1 watchdog_thresh=5 qcom_q6v5_pas.slpi_auto_b
 
 | 项 | 位置 | 说明 |
 |---|---|---|
-| 内核树 | `linux-6.17/` | 浅克隆 `yzddmr6/linux-sm8450-liuqin@liuqin-6.17`（ed0dad5d2，6.17.0-rc1） |
+| 内核树 | `linux-sm8450-yudi/` | 浅克隆 `yzddmr6/linux-sm8450-liuqin@liuqin-6.17`（ed0dad5d2，6.17.0-rc1） |
 | mkbootimg | `tools/aosp-mkbootimg/` | AOSP commit 954bc3ea（与参考项目同版本） |
 | avbtool | `tools/avb/avbtool.py` | LineageOS android_external_avb lineage-21.0 |
 | busybox | 取自 rootfs `/usr/bin/busybox` | arm64 静态，已验证 |
@@ -269,7 +269,7 @@ hung_task_panic=1 softlockup_panic=1 watchdog_thresh=5 qcom_q6v5_pas.slpi_auto_b
 
 ```sh
 # 内核（Image.gz 14,658,947 / DTB 119,882 / modules）
-cd linux-6.17 && make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j32 Image.gz dtbs modules
+cd linux-sm8450-yudi && make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j32 Image.gz dtbs modules
 # initramfs（30 模块闭包，2,012,216 字节）
 bash scripts/mk-initramfs-local.sh
 # 诊断 DTB + boot 镜像

@@ -86,7 +86,7 @@ tar -C /mnt -xf ubuntu-rootfs.tar.gz
 ### 4.1 内核
 
 ```bash
-cd linux-6.17
+cd linux-sm8450-yudi
 make -j$(nproc) ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- Image.gz
 make -j$(nproc) ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- modules
 ```
@@ -122,7 +122,7 @@ KREL="$KREL" bash scripts/mk-initramfs-local.sh
 ```bash
 python3 tools/aosp-mkbootimg/mkbootimg.py --header_version 2 \
   --base 0x00000000 \
-  --kernel linux-6.17/arch/arm64/boot/Image.gz \
+  --kernel linux-sm8450-yudi/arch/arm64/boot/Image.gz \
   --ramdisk output/initramfs/yudi-initramfs-new.cpio.gz \
   --dtb output/boot/yudi-abl-new.dtb \
   --kernel_offset 0x8000 --ramdisk_offset 0x01000000 \

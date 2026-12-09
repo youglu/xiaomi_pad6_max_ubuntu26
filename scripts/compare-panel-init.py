@@ -16,7 +16,7 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DT_BASE = (os.path.join(_ROOT, "yudi-hardware/device-tree/soc") +
            "/qcom,mdss_mdp@ae00000/qcom,mdss_dsi_m80_42_02_0a_dsc_video/"
            "qcom,mdss-dsi-display-timings/timing@0")
-DRV_DEFAULT = os.path.join(_ROOT, "linux-6.17/drivers/gpu/drm/panel/panel-novatek-nt36532.c")
+DRV_DEFAULT = os.path.join(_ROOT, "linux-sm8450-yudi/drivers/gpu/drm/panel/panel-novatek-nt36532.c")
 
 # MIPI DCS 常量（linux/include/video/mipi_display.h）
 DCS = {
