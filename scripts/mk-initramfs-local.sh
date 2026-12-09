@@ -7,7 +7,11 @@ set -euo pipefail
 
 ROOT=${ROOT:-$(cd -- "$(dirname -- "$0")/.." && pwd)}
 SRC=$ROOT/linux-6.17
-KREL=$(make -s -C "$SRC" kernelrelease ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- 2>/dev/null | tail -1)
+# 模块目录名必须与已编译 Image 的 kernelrelease 一致。
+# 提交 DTS 等改动会改变 git HEAD，从而改变 make kernelrelease；
+# 若 Image 是旧 HEAD 构建的，必须显式指定 KREL，否则内核找不到模块
+# （表现为开机黑屏、USB 无设备）。可用 strings Image.gz 查出版本号。
+KREL=${KREL:-$(make -s -C "$SRC" kernelrelease ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- 2>/dev/null | tail -1)}
 STAGE=/tmp/yudi-initramfs-$$
 OUT=${OUT:-$ROOT/output/initramfs/yudi-initramfs.cpio.gz}
 BUSYBOX=${BUSYBOX:-/run/media/youg/diskE1/roms/yudi/ubuntu/rootfs/usr/bin/busybox}
@@ -19,8 +23,9 @@ michael_mic cmac ccm gcm ctr
 libcomposite u_serial usb_f_acm usb_f_rndis
 msm gpucc-sm8450 panel-xiaomi-m80 ktz8866 backlight gpi spi-geni-qcom novatek-nt36532-spi
 i2c-qcom-geni spi-geni-qcom
-pmic_glink qcom_battmgr qcom_pmic_typec ucsi
-qcom-spmi-adc5 qcom-spmi-temp-alarm"
+pmic_glink qcom_battmgr qcom_pmic_typec ucsi ps5169
+qcom-spmi-adc5 qcom-spmi-temp-alarm
+rtc-pm8xxx"
 
 echo "== modules_install -> $STAGE (kernelrelease=$KREL)"
 make -C "$SRC" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \

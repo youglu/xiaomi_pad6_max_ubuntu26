@@ -29,9 +29,9 @@
 | Audio 框架 | AudioReach + 4 功放 sound card | 同上 + 8 功放 | PARTIAL | sound card 的 DAI link 扩展到 8 个 amp |
 | Wi-Fi | QCA6490 / WCN6855（PCIe + ath11k） | QCA6490（PCIe `1c00000.qcom,pcie`） | FULL | 骨架已含 `pci17cb,1103` 与 wcn6855-pmu 供电 |
 | Bluetooth | WCN6855（`qcom,wcn6855-bt`，UART20） | QCA6490（UART20） | FULL | 骨架已就绪，`max-speed = 3200000` |
-| USB | DWC3 + QMP（USB3+DP AltMode）+ FSA4480 | DWC3 + QMP 双 PHY + **PS5169** + **EUSB2 repeater @0x4f** + FSA4480 | PARTIAL | 骨架当前为 **USB2-only**（`qcom,select-utmi-as-pipe-clk`）。2026-12-01 实测：直接改为 OTG+role-switch+USB3 PHY 会导致**启动黑屏且 USB 不枚举**，已回退；DP 需另行以可观测方式推进。运行时证据：`usb-phy = <&usb_2_ssphy &usb_2_hsphy>`、ps5169 en=GPIO58 |
+| USB | DWC3 + QMP（USB3+DP AltMode）+ FSA4480 | DWC3 + QMP 双 PHY + **PS5169** + **EUSB2 repeater @0x4f** + FSA4480 | PARTIAL | 骨架当前为 **USB2-only**（`Remove USB3 phy`）；需恢复 USB3 PHY 并加 PS5169。运行时证据：`usb-phy = <&usb_2_ssphy &usb_2_hsphy>`、ps5169 en=GPIO58 |
 | Type-C | UCSI / pmic-glink | UCSI / pmic-glink（`port0`） | FULL | 复用 pmic-glink |
-| DisplayPort | DP Alt Mode（usb_1_qmpphy） | DP Alt Mode（`card0-DP-1`, `sde_dp_aux`） | PARTIAL | 2026-12-01：DTS 启用后 `card0-DP-1` 已枚举（disconnected），插显示器后 HPD 到达控制器但 `DP PHY init -110`。根因：altmode 未协商出 DisplayPort（`supported_accessory_modes` 仅 `analog_audio debug`，partner 无 SVID）；vendor 的 `ucsi_glink` 依赖 **PS5169**，主线无该驱动，DP altmode 前置信道缺失 |
+| DisplayPort | DP Alt Mode（usb_1_qmpphy） | DP Alt Mode（`card0-DP-1`, `sde_dp_aux`） | PARTIAL | 需确认 yudi 使用 qmp phy 组合（与 USB3 共用） |
 | PMIC | pm8350/8350b/8350c/8450/pmk8350/pmr735a | 同上 + **PMR735B** | PARTIAL | 追加 `pmr735b.dtsi` 与 regulator 节点 |
 | Battery / 充电 | pmic-glink battmgr | 10000mAh，双电量计 fg1/fg2，PD/PPS | PARTIAL | 复用 battmgr；双电量计是否需双实例待确认 |
 | Haptics | 有 | `qcom,hv-haptics` + pm8350b swr haptics | FULL | 平台节点 |
