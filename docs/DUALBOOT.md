@@ -116,6 +116,23 @@ scripts/build-magisk-module.sh
 | 回到 Ubuntu 后 `yudi-switch status` | `live ubuntu, MATCHES boot_a` |
 | Magisk root | `uid=0 context=u:r:magisk:s0` |
 
+## 刷ubuntu时将android刷坏处理
+
+- 找到平板上现在运行的版本的原固件包，解压，本次修怎么是重新刷入原厂以下镜像后恢复正常
+boot.img
+recovery.img
+vbmeta.img
+vbmeta_system.img
+vendor_boot.img
+注意a/b分区，用fastboot 获得当前激活的分区，刷写时指定激活的分区，例如当前是a区处于激活，则用以下命令：
+```
+fastboot flash boot_a  镜像路径/boot.img
+fastboot flash boot_a  镜像路径/vendor_boot.img
+fastboot flash boot_a  镜像路径/recovery.img
+fastboot flash boot_a  镜像路径/vbmeta.img
+fastboot flash boot_a  镜像路径/vbmeta_system.img
+```
+
 ## 限制与风险
 
 - Android 侧需要 root；无 root 时只能在 Ubuntu 侧单向切换，Android 侧退回 fastboot。
